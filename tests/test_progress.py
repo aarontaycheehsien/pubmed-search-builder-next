@@ -469,3 +469,75 @@ def test_brief_eval_leaves_the_bulky_evidence_in_the_saved_attempt(ws, capsys):
     assert {"lines", "vocabulary", "inputs"} <= set(saved)
     code, full = psb(capsys, "eval")
     assert {"lines", "vocabulary", "inputs"} <= set(full) and "omitted" not in full
+
+
+def test_explicit_mining_respects_overlaps_and_records_override(ws, capsys):
+    ws.save_set("seeds", "seed", ["1", "2"])
+    ws.save_set("benchmark", "benchmark", ["2", "3"])
+    write_json(ws.root / "strategy.json", STRATEGY)
+    code, out = psb(capsys, "terms", "rank", "--set", "seeds", "--budget", "0")
+    assert code == 0 and out["records"] == 1 and ws.mined_pmids() == {"1"}
+    _, before = psb(capsys, "eval")
+    assert before["known_without_keyword_search"]["held_out"]["in_pubmed"] == 1
+
+    text(capsys, "terms", "rank", "--set", "benchmark", "--allow-held-out", "--budget", "0")
+    assert validation.digest(validation.input_snapshot(ws)) != before["input_sha256"]
+    _, after = psb(capsys, "eval")
+    assert after["sets"]["benchmark"]["development_pmids"] == ["2", "3"]
+    assert after["known_without_keyword_search"]["held_out"]["in_pubmed"] == 0
+    assert "excluded from held-out bounds" in "\n".join(deliver._recall_table(after))
+    assert "0 held out" in text(capsys, "progress", "known-records")
+
+
+def test_reference_cap_reported_even_if_every_selected_pmid_is_excluded(ws, capsys):
+    ws.save_set("seeds", "seed", ["7"])
+    code, result = psb(capsys, "neighbors", "1", "--links", "refs", "--max-per-seed", "1", "--exclude-known")
+    assert code == 0 and result["raw_links"] == 2 and result["candidates"] == result["shown"] == 0
+    assert result["truncated"] == [{"pmid": "1", "link": "refs", "available": 2, "kept": 1}]
+    assert "1 of 2 links" in result["progress"]["text"]
+    write_json(ws.root / "strategy.json", STRATEGY)
+    _, ev = psb(capsys, "eval")
+    assert "1 of 2 links" in "\n".join(deliver._citation_section(ev))
+    _, expanded = psb(capsys, "neighbors", "1", "--links", "refs", "--limit", "1")
+    assert not expanded["truncated"] and expanded["candidates"] == 2 and expanded["shown"] == 1
+    assert "Raise --limit" in expanded["progress"]["text"]
+
+
+def test_status_reflects_latest_measurement_and_set_edits(ws, capsys):
+    prepared(ws, capsys)
+    text(capsys, "eval")
+    ws.save_set("seeds", "seed", ["1", "2", "4", "8"])
+    assert not psb(capsys, "status")[1]["last_eval"]["current"]
+    text(capsys, "eval")
+    _, status = psb(capsys, "status")
+    assert status["versions"] == 1 and status["last_eval"]["current"]
+    assert status["last_eval"]["recall"]["seeds"] == 50.0
+
+
+def test_retry_after_interrupted_uid_measurement_preserves_regression(ws, capsys, monkeypatch):
+    from psb.ncbi import NcbiError
+    from test_guardrails import review as accept_warnings
+
+    prepared(ws, capsys)
+    text(capsys, "eval")
+    narrow = json.loads(json.dumps(STRATEGY))
+    narrow["blocks"][0]["terms"] = ["asthma*[tiab]"]
+    write_json(ws.root / "strategy.json", narrow)
+
+    def interrupted(pmids):
+        raise NcbiError("outage")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(ws.pubmed, "existing", interrupted)
+        code, failed = psb(capsys, "eval", "--note", "narrow")
+        assert code == 1 and failed["count"] and "since_previous" not in failed
+        assert progress.NOT_MEASURED in failed["progress"]["text"]
+        assert not psb(capsys, "status")[1]["last_eval"]["measured"]
+
+    code, retry = psb(capsys, "eval")
+    assert code == 0 and retry["since_previous"]["from_version"] == 1
+    assert retry["since_previous"]["known_lost"] == ["2"] and not retry["since_previous"]["known_gained"]
+    assert "not recovered: 2" in text(capsys, "progress", "test")
+    accept_warnings(ws, deliver.latest_evaluation(ws))
+    assert deliver.report(ws)["ok"]
+    assert "| 2 | narrow |" in (ws.root / "audit.md").read_text(encoding="utf-8")

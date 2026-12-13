@@ -1,5 +1,8 @@
+import pytest
+
 from psb.strategy import (
     Strategy,
+    StrategyError,
     block_query,
     core_query,
     full_query,
@@ -34,6 +37,26 @@ def test_custom_combine_substitutes_block_ids_only():
     query = core_query(strategy)
     assert query.startswith('("Vesico-Ureteral Reflux"[Mesh]')
     assert "AND ((" in query and "OR (ultrasonograph*[tiab]))" in query
+    assert not strategy.structural_errors()
+
+
+def test_combine_cannot_silently_drop_a_searched_block():
+    strategy = make(TWO, combine="condition")
+    issues = lint(strategy, concepts=[{"id": b["id"], "role": "search"} for b in TWO])
+    assert any(i["severity"] == "error" and "combine omits search blocks test" in i["message"] for i in issues)
+    assert not make(TWO[:1], combine="condition", optional=TWO[1:]).structural_errors()
+
+
+@pytest.mark.parametrize("bad", ["english[la]", {"query": "english[la]"}, {"clause": " "},
+                                 {"clause": None}, {"clause": ["english[la]"]}])
+def test_malformed_limit_reports_its_index(bad):
+    with pytest.raises(StrategyError, match=r"limits\[1\].*clause"):
+        make(TWO, limits=[{"clause": "humans[mh]"}, bad])
+
+
+def test_limits_must_be_a_list():
+    with pytest.raises(StrategyError, match="limits must be a list"):
+        make(TWO, limits={"clause": "english[la]"})
 
 
 def test_limits_render_not_and_and():
@@ -46,6 +69,32 @@ def test_wrap_term_only_wraps_top_level_operators():
     assert wrap_term("a[tiab] OR b[tiab]") == "(a[tiab] OR b[tiab])"
     assert wrap_term('"a OR b"[tiab]') == '"a OR b"[tiab]'
     assert wrap_term("(a[tiab] OR b[tiab])") == "(a[tiab] OR b[tiab])"
+
+
+@pytest.mark.parametrize("compound", [
+    "wheeze[tiab] AND(child[tiab])", "wheeze[tiab]AND (child[tiab])",
+    "(wheeze[tiab])NOT(child[tiab])", '("A AND B"[tiab])OR(child[tiab])',
+])
+def test_top_level_operator_next_to_parenthesis_stays_in_its_term(compound):
+    strategy = make([{"id": "a", "terms": ["asthma[tiab]", compound]}])
+    assert full_query(strategy) == f"(asthma[tiab] OR ({compound}))"
+
+
+def test_numbered_lines_preserve_compound_limits_and_exclusions():
+    strategy = make(TWO, limits=[
+        {"clause": "english[la] OR french[la]"},
+        {"clause": "NOT review[pt] OR editorial[pt]"},
+        {"clause": "NOT(animals[mh] NOT humans[mh])"},
+    ])
+    lines = numbered_lines(strategy)
+    assert [line["text"] for line in lines[-3:]] == [
+        "#7 AND (english[la] OR french[la])",
+        "#8 NOT (review[pt] OR editorial[pt])",
+        "#9 NOT (animals[mh] NOT humans[mh])",
+    ]
+    assert lines[-1]["query"] == full_query(strategy) == (
+        f"((({core_query(strategy)}) AND (english[la] OR french[la])) NOT (review[pt] OR editorial[pt])) "
+        "NOT ((animals[mh] NOT humans[mh]))")
 
 
 def test_numbered_lines_reference_blocks():

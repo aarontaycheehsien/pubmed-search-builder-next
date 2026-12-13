@@ -61,8 +61,12 @@ def summarize(issues: list[dict], *, complete: bool) -> dict:
 
 
 def input_snapshot(ws) -> dict:
-    return {"strategy": ws.strategy().to_dict(), "protocol": ws.protocol(), "sets": ws.sets(),
-            "as_of": ws.pubmed.as_of, "policy_version": POLICY_VERSION}
+    snapshot = {"strategy": ws.strategy().to_dict(), "protocol": ws.protocol(), "sets": ws.sets(),
+                "as_of": ws.pubmed.as_of, "policy_version": POLICY_VERSION}
+    mined = ws.mined_pmids()
+    if mined:
+        snapshot["mined_pmids"] = sorted(mined, key=int)
+    return snapshot
 
 
 # Protocol fields that record the conversation, not what is searched. Editing them after a review

@@ -241,7 +241,7 @@ python scripts/psb.py --workspace runs/demo report
 | `count`, `sample`, `fetch` | Run queries and inspect PubMed records and translations. |
 | `neighbors`, `resolve` | Find related records and resolve DOIs/PMCIDs to PMIDs. `--source openalex` follows reference lists and citing works in OpenAlex, mapped back to PMIDs. |
 | `sample --source openalex` | Find prior reviews in OpenAlex, including reviews outside PubMed (`--purpose prior-reviews`), or draw a seeded random frame sample of an OpenAlex topic (`--purpose frame --topic T...`). |
-| `known profile` | Compare the OpenAlex topics and decades of the known set with a sample of the current result, to show where known records are thin. |
+| `known profile` | After drafting the strategy, compare known records with a sample of results by OpenAlex topic and decade. |
 | `mesh lookup`, `mesh show` | Inspect MeSH descriptors, entry terms, narrower headings, and counts. |
 | `set add/remove/split/list` | Manage known-record sets. |
 | `lint` | Run offline syntax and design checks. |
@@ -251,12 +251,18 @@ python scripts/psb.py --workspace runs/demo report
 | `report` | Perform final live validation and generate the protected query and audit. |
 | `screen` | Record screening decisions (include, exclude, uncertain) on candidate records. |
 | `progress` | Render the standard progress message for a workflow step, or list every message sent. |
+| `log`, `cache`, `doctor` | Inspect provenance, cache, and configuration. |
 
 Progress messages are fixed templates over workspace state. Commands that search for candidates,
 screen, change sets, evaluate, run the critic or report attach one as `progress`. The agent relays
 `progress.text` to the user verbatim. These messages and their logs never affect the evaluation,
-critic or delivery hashes.
-| `log`, `cache`, `doctor` | Inspect provenance, cache, and configuration. |
+critic or delivery hashes. The separate `mining.jsonl` file records PMIDs used for term
+mining and is part of the evaluation inputs. Preserve it with the workspace.
+
+Split development records before mining terms. `set split` requires a new destination.
+For PubMed reference lists, check `truncated` in the `neighbors` output before interpreting
+the candidate count. See [known records](references/known-records.md) for the two limits
+and how to keep validation records independent.
 
 ## Tests
 
@@ -269,7 +275,7 @@ Offline tests use a fake PubMed corpus to test Boolean evaluation and workflow g
 An opt-in live smoke test is also available:
 
 ```bash
-PSB_LIVE_TESTS=1 python -m pytest tests/test_guardrails.py -q
+PSB_LIVE_TESTS=1 python -m pytest tests/test_guardrails.py::test_live_authority_and_translation -q
 ```
 
 Delivery policy and phrase-warning handling are documented in [`references/validation.md`](references/validation.md).

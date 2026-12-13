@@ -59,6 +59,11 @@ Budget: screen at most about 150 candidates at `standard` and 400 at `thorough`.
      scope, use the reference lists of two or three reviews on overlapping or broader topics.
    - Run `--links refs` on its own, not together with `similar` or `citedin`, so the records it
      finds are logged as coming from a reference list.
+   - For PubMed, check `truncated` before concluding the list is exhausted. By default
+     `--max-per-seed 50` keeps the first 50 links per origin and link type **before**
+     deduplication, date checks and known-record exclusions. `--limit 100` controls the
+     final display. For a list of 173 references, use `--max-per-seed 200 --limit 200`
+     to inspect the whole list when the screening budget permits.
    - PubMed has no list for most reviews outside PMC. `psb sample --purpose prior-reviews` reports
      `refs_openalex`, the references OpenAlex holds for each review; follow those with
      `psb neighbors <PMID or DOI> --links refs --source openalex`. A review with no list in either
@@ -74,7 +79,8 @@ Budget: screen at most about 150 candidates at `standard` and 400 at `thorough`.
    hits are for mining vocabulary. They cannot validate the strategy or an optional block.
 3. **Neighbours.** `psb neighbors --set seeds --links similar,citedin --exclude-known` ranks
    records linked to several known records first. Screen before use.
-4. **Where the known set is thin** (`thorough`). `psb known profile` compares the OpenAlex
+4. **Where the known set is thin** (`thorough`, after the first draft in step 5).
+   `psb known profile` compares the OpenAlex
    topics and decades of the known set with a spread sample of the current result, and names
    topics and decades that hold a sizeable share of the result and no known record. Look for a
    review there. The profile is not evidence of recall; never report it as such.
@@ -85,6 +91,8 @@ Budget: screen at most about 150 candidates at `standard` and 400 at `thorough`.
    (`--source "OpenAlex frame sample"`), and `psb eval` reports recall within the frame with a 95%
    bound. Adding only the misses, or only the hits, biases the estimate; `psb eval` says the
    estimate is incomplete while any sampled record is unscreened or any include is in no set.
+   It withholds percentages and bounds in either case and when a screened-in record in the
+   search window was used for development. Records marked uncertain remain outside the estimate.
 
 ## Screening candidates
 
@@ -107,8 +115,16 @@ Never add unscreened pilot hits or neighbours to a set: they are candidates, not
 ## Holding records out
 
 When development records reach about 10 or more, run `psb set split seeds --fraction 0.3` (or on
-`relevant`) before mining. Do not mine the `validation` set. If you later add terms because of
-a validation miss, report that the set became part of development.
+`relevant`) before mining. The destination must be new. If `validation` already exists,
+choose a separate name with `--into`, for example `--into validation2`. The split samples
+only records that have not already supplied terms.
+
+Do not mine validation or benchmark records. Even with `--set seeds`, overlapping held-out
+PMIDs are excluded. The workspace records the PMIDs used by `terms rank` in `mining.jsonl`.
+Any mined record, including one explicitly exposed with `--allow-held-out`, stays outside
+held-out recall bounds if its role changes. For older runs, this file cannot reconstruct
+past mining. Identify prior use in your audit. If you later add terms because of a validation
+miss, report that the set became part of development.
 
 ## When you have nothing
 

@@ -4,6 +4,7 @@
     strategy.json    the current strategy (see strategy.py)
     sets/<name>.json PMID sets with a role
     records.jsonl    fetched PubMed records, one per line, keyed by PMID
+    mining.jsonl     PMIDs actually used for term mining, even if their set roles change
     history/         each evaluated strategy version with its evaluation
     critic/          critic packets and rounds
     log.jsonl        every command and NCBI request, appended automatically
@@ -18,6 +19,7 @@ import datetime as dt
 import hashlib
 import json
 import os
+import tempfile
 import time
 import uuid
 from pathlib import Path
@@ -61,6 +63,16 @@ def now() -> str:
 
 def sha256_text(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def measured(evaluation: dict) -> bool:
+    """A count can arrive before an outage interrupts known-record checks."""
+    if evaluation.get("count") is None or "sets" not in evaluation:
+        return False
+    if evaluation["sets"] and not {"known_in_pubmed", "retrieved_known"} <= evaluation.keys():
+        return False
+    return not any(b["code"] in {"validation_unavailable", "inputs_changed"}
+                   for b in evaluation.get("validation", {}).get("blockers", []))
 
 
 def read_json(path: Path) -> object:
@@ -146,15 +158,19 @@ class Workspace:
         return Strategy.from_dict(read_json(self.root / "strategy.json"))
 
     def log(self, entry: dict) -> None:
+        self._append("log.jsonl", entry)
+
+    def _append(self, filename: str, entry: dict) -> None:
         # A buffered text-mode append can split into more than one underlying write, so two
         # `psb` processes running at once (the agent backgrounding commands, or a second
         # terminal) can interleave and corrupt a line. A single os.write of the encoded bytes to
         # an O_APPEND descriptor is one kernel call, which the OS does not interleave with
         # another process's own single call to the same file.
         line = (json.dumps({"ts": now(), **entry}, ensure_ascii=False) + "\n").encode("utf-8")
-        fd = os.open(self.root / "log.jsonl", os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
+        fd = os.open(self.root / filename, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
         try:
-            os.write(fd, line)
+            if os.write(fd, line) != len(line):
+                raise WorkspaceError(f"incomplete write to {filename}")
         finally:
             os.close(fd)
 
@@ -234,11 +250,72 @@ class Workspace:
         self.log({"type": "set", "name": name, "role": role, "size": len(pmids)})
         return {"name": name, **data, "overlap_with_other_roles": {k: v for k, v in overlap.items() if v}}
 
-    def mining_pmids(self) -> list[str]:
-        """Known relevant records that term mining may use (never validation or benchmark)."""
-        held_out = {p for d in self.sets().values() if d.get("role") not in MINING_ROLES for p in d.get("pmids", [])}
-        pmids = [p for d in self.sets().values() if d.get("role") in MINING_ROLES for p in d.get("pmids", [])]
-        return sorted({p for p in pmids if p not in held_out}, key=int)
+    def split_set(self, name: str, into: str, held: list[str], *, source: str) -> None:
+        """Publish the holdout before removing anything from the development set."""
+        original, target = self.set_path(name), self.set_path(into)
+        data = self.get_set(name)
+        if data["role"] not in MINING_ROLES:
+            raise WorkspaceError("split a seed or relevant set only")
+        if target.exists():
+            raise WorkspaceError(f"set {into!r} already exists; choose a new name with --into")
+        selected = set(held)
+        remaining = [p for p in data["pmids"] if p not in selected]
+        if not selected or not remaining or not selected.issubset(data["pmids"]):
+            raise WorkspaceError("split requires nonempty development and validation subsets")
+        stamp = now()
+        with tempfile.TemporaryDirectory(dir=original.parent) as staging:
+            dev, validation = Path(staging) / "dev.json", Path(staging) / "validation.json"
+            write_json(dev, {**data, "pmids": remaining, "updated": stamp})
+            write_json(validation, {"role": "validation", "pmids": held, "source": source, "note": "", "updated": stamp})
+            # Atomic create without overwriting a set created during staging. Even a
+            # crash between publications leaves both copies of the held-out PMIDs.
+            os.link(validation, target)
+            try:
+                dev.replace(original)
+            except OSError:
+                if target.samefile(validation):
+                    target.unlink()
+                raise
+        self.log({"type": "set", "name": name, "role": data["role"], "size": len(remaining)})
+        self.log({"type": "set", "name": into, "role": "validation", "size": len(held)})
+
+    def mining_pmids(self, names: list[str] | None = None, *, allow_held_out: bool = False) -> list[str]:
+        """A named development set must respect holdouts in every other set too."""
+        sets = self.sets()
+        for name in names or []:
+            if name not in sets:
+                raise WorkspaceError(f"no set named {name!r}")
+        held = {p for d in sets.values() if d.get("role") not in MINING_ROLES for p in d["pmids"]}
+        chosen = set()
+        for name, data in sets.items():
+            if names and name not in names:
+                continue
+            if data["role"] in MINING_ROLES:
+                chosen.update(set(data["pmids"]) - held)
+            elif names and allow_held_out:
+                chosen.update(data["pmids"])
+        return sorted(chosen, key=int)
+
+    def record_mining(self, pmids: list[str]) -> None:
+        if pmids:
+            self._append("mining.jsonl", {"pmids": pmids})
+
+    def mined_pmids(self) -> set[str]:
+        """Fail closed on incomplete mining evidence: an omitted PMID could look independent."""
+        path = self.root / "mining.jsonl"
+        if not path.exists():
+            return set()
+        mined = set()
+        with path.open(encoding="utf-8") as handle:
+            for number, line in enumerate(handle, 1):
+                try:
+                    ids = json.loads(line)["pmids"]
+                    if not isinstance(ids, list) or not all(isinstance(p, str) and p.isdigit() for p in ids):
+                        raise ValueError
+                    mined.update(ids)
+                except (KeyError, TypeError, ValueError) as exc:
+                    raise WorkspaceError(f"invalid mining.jsonl entry on line {number}") from exc
+        return mined
 
     # -- records -------------------------------------------------------------------------
 
@@ -269,6 +346,27 @@ class Workspace:
 
     def versions(self) -> list[dict]:
         return [read_json(p) for p in sorted((self.root / "history").glob("v*.json"))]  # type: ignore[misc]
+
+    def measurement_history(self) -> list[dict]:
+        """Use the first measured retry for a version whose original attempt failed."""
+        versions = self.versions()
+        pending = {v["version"]: v for v in versions if not measured(v["evaluation"])}
+        if pending:
+            for attempt in self.attempts():
+                ev = attempt["evaluation"]
+                if ev.get("version") in pending and measured(ev):
+                    pending.pop(ev["version"])["evaluation"] = ev
+                if not pending:
+                    break
+        return versions
+
+    def last_evaluation(self, *, measured_only: bool = False) -> dict | None:
+        """Read newest first, usually only one file even in long builds."""
+        for path in sorted((self.root / "attempts").glob("*.json"), reverse=True):
+            ev = read_json(path)["evaluation"]
+            if not measured_only or measured(ev):
+                return ev
+        return None
 
     def save_version(self, evaluation: dict, note: str) -> dict:
         versions = self.versions()

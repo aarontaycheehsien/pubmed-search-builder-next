@@ -9,9 +9,9 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from . import validation
-from .evaluate import evaluate, compare
-from .strategy import Strategy
-from .workspace import Workspace, WorkspaceError, ROLES, now, read_json, write_json, sha256_text
+from .evaluate import evaluate, compare, effective_query
+from .strategy import Strategy, full_query, numbered_lines
+from .workspace import Workspace, WorkspaceError, ROLES, measured, now, read_json, write_json, sha256_text
 
 DOMAINS = ["translation", "operators", "subject_headings", "text_words", "syntax", "limits_filters"]
 SEVERITIES = {"must-fix", "should-fix", "document"}
@@ -27,13 +27,16 @@ OVERRIDABLE_KINDS = {"lexical", "structural", "scope", "reporting"}
 def record_evaluation(ws: Workspace, evaluation: dict, *, note: str = "") -> None:
     versions = ws.versions()
     previous = versions[-1] if versions else None
-    attempts = ws.attempts()
-    last_eval = next((a["evaluation"] for a in reversed(attempts) if a.get("evaluation", {}).get("count") is not None), None)
-    comparison = ({"evaluation": last_eval, "strategy": last_eval["inputs"]["strategy"],
-                   "version": last_eval.get("version")} if last_eval and last_eval.get("inputs") else previous)
-    diff = compare(comparison, evaluation, evaluation["inputs"]["strategy"])
-    if diff:
-        evaluation["since_previous"] = diff
+    if measured(evaluation):
+        last_eval = ws.last_evaluation(measured_only=True)
+        if last_eval and last_eval.get("inputs"):
+            comparison = {"evaluation": last_eval, "strategy": last_eval["inputs"]["strategy"],
+                          "version": last_eval.get("version")}
+        else:
+            comparison = next((v for v in reversed(versions) if measured(v["evaluation"])), None)
+        diff = compare(comparison, evaluation, evaluation["inputs"]["strategy"])
+        if diff:
+            evaluation["since_previous"] = diff
     strategy_hash = sha256_text(json.dumps(evaluation["inputs"]["strategy"], sort_keys=True))
     if previous is None or previous["strategy_sha256"] != strategy_hash:
         saved = ws.save_version(evaluation, note)
@@ -117,10 +120,9 @@ def override_finding(ws: Workspace, finding_id: str, reason: str) -> dict:
 
 
 def latest_evaluation(ws: Workspace) -> dict:
-    attempts = ws.attempts()
-    if not attempts:
+    evaluation = ws.last_evaluation()
+    if evaluation is None:
         raise WorkspaceError("run psb eval: legacy evaluations need fresh validation")
-    evaluation = attempts[-1]["evaluation"]
     if evaluation.get("input_sha256") != validation.digest(validation.input_snapshot(ws)):
         raise WorkspaceError("workspace changed since the last psb eval; run psb eval first")
     return evaluation
@@ -188,7 +190,8 @@ def _recall_table(evaluation: dict) -> list[str]:
     for name, data in (evaluation.get("sets") or {}).items():
         recall = "n/a" if data["recall_percent"] is None else f"{data['recall_percent']}%"
         free = data.get("without_keyword_search") or {}
-        rows.append(f"| {name} | {data['role']} ({ROLES.get(data['role'], '')}) | {data['in_pubmed']} | {data['retrieved']} | {recall} "
+        independence = data.get("independence", ROLES.get(data["role"], ""))
+        rows.append(f"| {name} | {data['role']} ({independence}) | {data['in_pubmed']} | {data['retrieved']} | {recall} "
                     f"| {free.get('retrieved', 'n/a')} / {free.get('in_pubmed', 'n/a')} |")
     free = evaluation.get("known_without_keyword_search")
     if free:
@@ -219,6 +222,10 @@ def _citation_section(evaluation: dict) -> list[str]:
         lines.append(f"| {row['batch']} | {(row.get('at') or 'not recorded')[:10]} | {row['index']} | {row['direction']} | "
                      f"{row['seed_records']} | {row['candidates'] if row['candidates'] is not None else 'n/a'} | {row['shown']} | "
                      f"{row['screened_in']} |")
+    for row in rows:
+        if capped := row.get("truncated"):
+            lines += ["", f"Batch {row['batch']} retained {sum(c['kept'] for c in capped):,} of "
+                      f"{sum(c['available'] for c in capped):,} links across capped lists before deduplication and exclusions."]
     return lines + [""]
 
 
@@ -575,6 +582,16 @@ def verify_delivery(ws: Workspace) -> dict:
                 raise WorkspaceError(f"{name} is incomplete or changed")
         if (ws.root / "final-query.txt").read_text(encoding="utf-8").strip() != manifest.get("query"):
             raise WorkspaceError("query does not match the validated receipt")
+        # Older receipts bind the strategy JSON but may have rendered its Boolean
+        # operators differently. Keep compatible receipts valid across upgrades.
+        strategy = Strategy.from_dict(snapshot["strategy"])
+        strategy.validate()
+        if effective_query(full_query(strategy), snapshot["as_of"]) != manifest["query"]:
+            raise WorkspaceError("query rendering changed; run psb eval, review the query and run psb report")
+        attempt = read_json(ws.root / "attempts" / f"{manifest.get('attempt_id')}.json")
+        saved = attempt.get("evaluation", {}).get("lines", [])
+        if [line.get("text") for line in saved] != [line["text"] for line in numbered_lines(strategy)]:
+            raise WorkspaceError("numbered search lines changed; run psb report again")
         return {"ok": True, "query_file": str(ws.root / "final-query.txt"), "manifest": manifest}
     except (WorkspaceError, OSError, ValueError, TypeError, AttributeError) as exc:
         return {"ok": False, "error": str(exc)}
@@ -598,7 +615,7 @@ def _overridden_section(overridden: list[dict]) -> list[str]:
 def _audit(ws: Workspace, evaluation: dict, rounds: list[dict], overridden: list[dict] | None = None) -> str:
     protocol = evaluation["inputs"]["protocol"]
     strategy = Strategy.from_dict(evaluation["inputs"]["strategy"])
-    versions = ws.versions()
+    versions = ws.measurement_history()
     version = {"created": evaluation["run_date"], "strategy_sha256": validation.digest(strategy.to_dict())}
     log = ws.log_entries()
     ncbi = [e for e in log if e.get("type") == "ncbi"]
@@ -648,7 +665,6 @@ def _audit(ws: Workspace, evaluation: dict, rounds: list[dict], overridden: list
         lines += _recall_table(evaluation)
         lines += ["", "Relative recall against these sets is not absolute sensitivity. Development sets were used to "
                   "build the strategy and cannot show how it performs on unseen records.", ""]
-        lines += _citation_section(evaluation)
         if evaluation.get("misses"):
             lines += ["Missed records:", ""]
             lines += [f"- PMID {m['pmid']} ({', '.join(m['sets'])}): not retrieved by {', '.join(m['failing_blocks']) or 'limits'}"
@@ -656,6 +672,9 @@ def _audit(ws: Workspace, evaluation: dict, rounds: list[dict], overridden: list
             lines.append("")
     else:
         lines += ["No known relevant records were available, so recall was not estimated.", ""]
+        if frame := evaluation.get("known_from_frame_sample"):
+            lines += [frame["reading"], ""]
+    lines += _citation_section(evaluation)
     if isinstance(evaluation.get("ablation"), list):
         lines += ["### Leave-one-block-out", "", "| Block dropped | Records | Known records gained |", "|---|---:|---:|"]
         lines += [f"| {a['drop']} | {a['count']:,} | {a['known_gained']} |" for a in evaluation["ablation"]]
@@ -663,6 +682,9 @@ def _audit(ws: Workspace, evaluation: dict, rounds: list[dict], overridden: list
     lines += _optional_table(evaluation)
     lines += ["## Development history", "", "| Version | Records | Change | Known lost | Note |", "|---:|---:|---|---|---|"]
     for entry in versions:
+        if not measured(entry["evaluation"]):
+            lines.append(f"| {entry['version']} | incomplete | evaluation failed | unknown | {entry.get('note', '')} |")
+            continue
         diff = entry["evaluation"].get("since_previous") or {}
         changes = "; ".join(
             f"{block}: +{len(c.get('terms_added', []))} / -{len(c.get('terms_removed', []))}" for block, c in (diff.get("changes") or {}).items()

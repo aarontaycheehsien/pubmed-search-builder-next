@@ -126,6 +126,76 @@ def uid_block(pmids: Iterable[str]) -> str:
     return " OR ".join(f"{pmid}[uid]" for pmid in pmids)
 
 
+def _check_search(data: dict, params: dict[str, str]) -> None:
+    result = data.get("esearchresult")
+    db = params.get("db")
+    if (not isinstance(result, dict) or not str(result.get("count", "")).isdecimal()
+            or not isinstance(result.get("idlist"), list)
+            or any(not str(uid).isdecimal() for uid in result["idlist"])):
+        raise NcbiError(f"malformed {db} search response: count and idlist are required")
+    if db == "pubmed" and not isinstance(result.get("querytranslation"), str):
+        raise NcbiError("malformed PubMed search response: querytranslation is required")
+    if db == "mesh" and len(result["idlist"]) != min(int(params.get("retmax", 20)), int(result["count"])):
+        raise NcbiError("incomplete MeSH search response")
+
+
+def _check_summary(data: dict, params: dict[str, str]) -> None:
+    result = data.get("result")
+    if not isinstance(result, dict) or not isinstance(result.get("uids"), list):
+        raise NcbiError("malformed summary response")
+    uids = [str(uid) for uid in result["uids"]]
+    if any(not isinstance(result.get(uid), dict) for uid in uids):
+        raise NcbiError("incomplete summary response")
+    if params.get("db") == "mesh":
+        if set(uids) != set(params["id"].split(",")):
+            raise NcbiError("incomplete MeSH summary response")
+        for uid in uids:
+            terms = result[uid].get("ds_meshterms")
+            if (not result[uid].get("ds_meshui") or not isinstance(terms, list)
+                    or not terms or not all(isinstance(t, str) and t.strip() for t in terms)):
+                raise NcbiError("incomplete MeSH summary response")
+
+
+def _decode_response(endpoint: str, params: dict[str, str], raw: bytes) -> dict | ET.Element | None:
+    """Check the response format and required fields before trusting or caching a success."""
+    if endpoint == "efetch.fcgi" and params.get("retmode") == "xml":
+        try:
+            root = ET.fromstring(raw)
+        except (ET.ParseError, LookupError, ValueError) as exc:
+            raise NcbiError(f"efetch returned invalid XML: {exc}") from exc
+        if params.get("db") == "pubmed" and root.tag != "PubmedArticleSet":
+            raise NcbiError("malformed PubMed fetch response")
+        return root
+    if params.get("retmode") != "json" and endpoint not in {"idconv", "mesh-descriptor"}:
+        return None
+    try:
+        # eLink sometimes embeds raw control characters in strings.
+        data = json.loads(raw.decode("utf-8"), strict=endpoint != "elink.fcgi")
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise NcbiError(f"NCBI returned invalid JSON from {endpoint}: {exc}") from exc
+    if not isinstance(data, dict):
+        raise NcbiError(f"NCBI {endpoint} returned a non-object JSON body")
+
+    if endpoint == "esearch.fcgi":
+        _check_search(data, params)
+    elif endpoint == "esummary.fcgi":
+        _check_summary(data, params)
+    elif endpoint == "elink.fcgi" and not isinstance(data.get("linksets"), list):
+        raise NcbiError("malformed link response")
+    elif endpoint == "idconv" and not isinstance(data.get("records"), list):
+        raise NcbiError("malformed identifier conversion response")
+    elif endpoint == "mesh-descriptor" and data.get("identifier") != params["ui"]:
+        raise NcbiError("descriptor authority identity mismatch")
+    elif endpoint == "einfo.fcgi":
+        try:
+            fields = data["einforesult"]["dbinfo"][0]["fieldlist"]
+            if not fields or any("name" not in row or "fullname" not in row for row in fields):
+                raise NcbiError("incomplete PubMed field information")
+        except (KeyError, TypeError, IndexError) as exc:
+            raise NcbiError("malformed PubMed field information") from exc
+    return data
+
+
 class PubMed:
     def __init__(
         self,
@@ -157,12 +227,24 @@ class PubMed:
         return merged
 
     def request(self, endpoint: str, params: dict[str, str], *, method: str = "GET", url: str | None = None) -> bytes:
+        return self._response(endpoint, params, method=method, url=url)[0]
+
+    def _response(self, endpoint: str, params: dict[str, str], *, method: str = "GET",
+                  url: str | None = None) -> tuple[bytes, dict | ET.Element | None]:
         merged = self._params(params) if url is None else dict(params)
         visible = {k: v for k, v in params.items() if k not in {"api_key", "email"}}
         cached = self.cache.get(endpoint, merged)
-        if cached is not None and body_error(cached) is None:
-            self.log({"type": "ncbi", "endpoint": endpoint, "params": visible, "cache": True})
-            return cached
+        if cached is not None:
+            try:
+                if body_error(cached):
+                    raise NcbiError("cached NCBI error")
+                parsed = _decode_response(endpoint, merged, cached)
+            except NcbiError:
+                # Earlier versions stored HTTP 200 replies before decoding them.
+                self.cache.discard(endpoint, merged)
+            else:
+                self.log({"type": "ncbi", "endpoint": endpoint, "params": visible, "cache": True})
+                return cached, parsed
         headers = {"User-Agent": f"{self.tool}/2.0" + (f" ({self.email})" if self.email else "")}
         failure = ""
         for attempt in range(BODY_ERROR_RETRIES + 1):
@@ -179,41 +261,36 @@ class PubMed:
             self.requests += 1
             failure = body_error(body) or ""
             if not failure:
-                self.cache.put(endpoint, merged, body)
                 self.log({"type": "ncbi", "endpoint": endpoint, "params": visible, "cache": False})
-                return body
+                parsed = _decode_response(endpoint, merged, body)
+                self.cache.put(endpoint, merged, body)
+                return body, parsed
             if "cannot search because" in failure.casefold():
                 raise NcbiError(f"PubMed rejected the query (not an outage): {failure}")
             if attempt < BODY_ERROR_RETRIES:
                 time.sleep(2**attempt)
         raise NcbiError(f"NCBI {endpoint} kept reporting an error: {failure}")
 
-    def _json(self, endpoint: str, params: dict[str, str], *, method: str = "GET") -> dict:
-        raw = self.request(endpoint, params, method=method)
-        try:
-            # eLink sometimes embeds raw control characters in strings.
-            data = json.loads(raw.decode("utf-8"), strict=endpoint != "elink.fcgi")
-        except (UnicodeDecodeError, ValueError) as exc:
-            raise NcbiError(f"NCBI returned invalid JSON from {endpoint}: {exc}") from exc
-        if not isinstance(data, dict):
-            raise NcbiError(f"NCBI {endpoint} returned a non-object JSON body")
-        return data
+    def _json(self, endpoint: str, params: dict[str, str], *, method: str = "GET", url: str | None = None) -> dict:
+        _, parsed = self._response(endpoint, params, method=method, url=url)
+        assert isinstance(parsed, dict)
+        return parsed
 
     # -- PubMed ----------------------------------------------------------------------------
 
-    def search(self, query: str, *, retmax: int = 0, retstart: int = 0, sort: str | None = None, dated: bool = True) -> dict:
+    def _search_params(self, query: str, retmax: int, retstart: int = 0, sort: str | None = None, dated: bool = True) -> dict[str, str]:
         params = {"db": "pubmed", "term": query, "retmode": "json", "retmax": str(retmax), "retstart": str(retstart)}
         if sort:
             params["sort"] = sort
         if dated and self.as_of:
             params.update({"datetype": "edat", "mindate": "1800/01/01", "maxdate": self.as_of.replace("-", "/")})
+        return params
+
+    def search(self, query: str, *, retmax: int = 0, retstart: int = 0, sort: str | None = None, dated: bool = True) -> dict:
+        params = self._search_params(query, retmax, retstart, sort, dated)
         data = self._json("esearch.fcgi", params, method="POST" if len(query) > POST_THRESHOLD else "GET")
-        result = data.get("esearchresult")
-        if (not isinstance(result, dict) or not str(result.get("count", "")).isdigit()
-                or not isinstance(result.get("idlist"), list)
-                or not isinstance(result.get("querytranslation"), str)):
-            raise NcbiError("malformed PubMed search response: count, idlist and querytranslation are required")
-        translation = str(result.get("querytranslation", ""))
+        result = data["esearchresult"]
+        translation = result["querytranslation"]
         stack = [
             {"term": item.get("term", ""), "field": item.get("field", ""), "count": int(item.get("count", 0) or 0)}
             for item in result.get("translationstack", []) or []
@@ -221,8 +298,8 @@ class PubMed:
         ]
         return {
             "query": query,
-            "count": int(result.get("count", 0) or 0),
-            "pmids": [str(p) for p in result.get("idlist", [])],
+            "count": int(result["count"]),
+            "pmids": [str(p) for p in result["idlist"]],
             "translation": translation,
             "raw_diagnostics": {k: result.get(k) for k in ("warninglist", "errorlist", "translationset")},
             "term_counts": stack,
@@ -239,7 +316,14 @@ class PubMed:
         found: set[str] = set()
         for chunk in chunks(sorted(set(pmids)), UID_CHUNK):
             combined = f"({query}) AND ({uid_block(chunk)})" if query else uid_block(chunk)
-            found.update(self.search(combined, retmax=len(chunk))["pmids"])
+            result = self.search(combined, retmax=len(chunk))
+            ids = result["pmids"]
+            # The UID clause caps matches at retmax. A short page cannot establish absence.
+            unique = set(ids)
+            if len(ids) != result["count"] or len(unique) != len(ids) or not unique.issubset(chunk):
+                self.cache.discard("esearch.fcgi", self._search_params(combined, len(chunk)))
+                raise NcbiError("inconsistent PubMed UID response: expected one requested PMID per reported hit")
+            found.update(ids)
         return found
 
     def existing(self, pmids: Iterable[str]) -> set[str]:
@@ -249,14 +333,11 @@ class PubMed:
     def fetch(self, pmids: Iterable[str]) -> list[dict]:
         records: list[dict] = []
         for chunk in chunks([str(p) for p in pmids], FETCH_CHUNK):
-            raw = self.request(
+            _, root = self._response(
                 "efetch.fcgi", {"db": "pubmed", "id": ",".join(chunk), "retmode": "xml"},
                 method="POST" if len(chunk) > 50 else "GET",
             )
-            try:
-                root = ET.fromstring(raw)
-            except ET.ParseError as exc:
-                raise NcbiError(f"efetch returned invalid XML: {exc}") from exc
+            assert isinstance(root, ET.Element)
             records.extend(parse_article(node) for node in root.findall("./PubmedArticle"))
         return records
 
@@ -266,7 +347,7 @@ class PubMed:
         for chunk in chunks([str(p) for p in pmids], FETCH_CHUNK):
             data = self._json("esummary.fcgi", {"db": "pubmed", "id": ",".join(chunk), "retmode": "json"},
                               method="POST" if len(chunk) > 50 else "GET")
-            result = data.get("result", {})
+            result = data["result"]
             for uid in result.get("uids", []):
                 item = result.get(uid) or {}
                 entrez = next((h.get("date", "") for h in item.get("history", []) if h.get("pubstatus") == "entrez"), "")
@@ -303,8 +384,7 @@ class PubMed:
         params = {"ids": ",".join(ids), "format": "json", "tool": self.tool}
         if self.email:
             params["email"] = self.email
-        raw = self.request("idconv", params, url=IDCONV_URL)
-        data = json.loads(raw.decode("utf-8"))
+        data = self._json("idconv", params, url=IDCONV_URL)
         return {
             str(item.get("requested-id", "")): str(item.get("pmid", ""))
             for item in data.get("records", [])
@@ -315,47 +395,21 @@ class PubMed:
 
     def mesh_search(self, term: str, *, retmax: int = 10) -> list[str]:
         data = self._json("esearch.fcgi", {"db": "mesh", "term": term, "retmode": "json", "retmax": str(retmax)})
-        result = data.get("esearchresult")
-        if not isinstance(result, dict) or not isinstance(result.get("idlist"), list) or not str(result.get("count", "")).isdigit():
-            raise NcbiError("malformed MeSH search response")
-        if len(result["idlist"]) != min(retmax, int(result["count"])):
-            raise NcbiError("incomplete MeSH search response")
-        return [str(uid) for uid in result["idlist"]]
+        return [str(uid) for uid in data["esearchresult"]["idlist"]]
 
     def mesh_summary(self, uids: list[str]) -> list[dict]:
         if not uids:
             return []
         data = self._json("esummary.fcgi", {"db": "mesh", "id": ",".join(uids), "retmode": "json"})
-        result = data.get("result", {})
-        if (not isinstance(result, dict) or not isinstance(result.get("uids"), list)
-                or set(map(str, result["uids"])) != set(map(str, uids))
-                or any(not isinstance(result.get(str(uid)), dict) or not result[str(uid)].get("ds_meshui")
-                       or not isinstance(result[str(uid)].get("ds_meshterms"), list)
-                       or not result[str(uid)]["ds_meshterms"]
-                       or not all(isinstance(t, str) and t.strip() for t in result[str(uid)]["ds_meshterms"])
-                       for uid in uids)):
-            raise NcbiError("incomplete MeSH summary response")
+        result = data["result"]
         return [result[str(uid)] for uid in result["uids"]]
 
     def field_names(self) -> set[str]:
         data = self._json("einfo.fcgi", {"db": "pubmed", "retmode": "json"})
-        try:
-            rows = data["einforesult"]["dbinfo"][0]["fieldlist"]
-            names = {str(row[k]).casefold() for row in rows for k in ("name", "fullname")}
-        except (KeyError, TypeError, IndexError) as exc:
-            raise NcbiError("malformed PubMed field information") from exc
-        if not names:
-            raise NcbiError("empty PubMed field information")
-        return names
+        rows = data["einforesult"]["dbinfo"][0]["fieldlist"]
+        return {str(row[k]).casefold() for row in rows for k in ("name", "fullname")}
 
     def mesh_descriptor(self, ui: str) -> dict:
         if not re.fullmatch(r"D\d+", ui):
             raise NcbiError("descriptor authority requires a D identifier")
-        raw = self.request("mesh-descriptor", {"ui": ui}, url=f"https://id.nlm.nih.gov/mesh/{ui}.json")
-        try:
-            data = json.loads(raw)
-        except ValueError as exc:
-            raise NcbiError("malformed descriptor authority response") from exc
-        if not isinstance(data, dict) or data.get("identifier") != ui:
-            raise NcbiError("descriptor authority identity mismatch")
-        return data
+        return self._json("mesh-descriptor", {"ui": ui}, url=f"https://id.nlm.nih.gov/mesh/{ui}.json")

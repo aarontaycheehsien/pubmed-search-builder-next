@@ -42,6 +42,13 @@ class Limit:
     clause: str
     rationale: str = ""
 
+    def parts(self) -> tuple[str, str]:
+        """Use the same operator and operand for validation, execution and numbered lines."""
+        clause = self.clause.strip()
+        if re.match(r"NOT(?=\s|\()", clause):
+            return "NOT", clause[3:].strip()
+        return "AND", clause
+
 
 @dataclass
 class Strategy:
@@ -65,11 +72,14 @@ class Strategy:
             return found
 
         blocks = read_blocks("blocks")
-        limits = [
-            Limit(str(item.get("clause", "")).strip(), str(item.get("rationale", "")).strip())
-            for item in data.get("limits") or []
-            if isinstance(item, dict) and str(item.get("clause", "")).strip()
-        ]
+        raw_limits = data.get("limits", [])
+        if not isinstance(raw_limits, list):
+            raise StrategyError("limits must be a list of objects with a clause and rationale")
+        limits = []
+        for index, item in enumerate(raw_limits):
+            if not isinstance(item, dict) or not isinstance(item.get("clause"), str) or not item["clause"].strip():
+                raise StrategyError(f"limits[{index}] must be an object with a nonempty string 'clause'")
+            limits.append(Limit(item["clause"].strip(), str(item.get("rationale") or "").strip()))
         combine = data.get("combine")
         return cls(blocks, str(combine).strip() if combine else None, limits, read_blocks("optional"))
 
@@ -117,6 +127,9 @@ class Strategy:
             unknown = sorted(words - seen)
             if unknown:
                 errors.append(f"combine references unknown block ids: {', '.join(unknown)}")
+            unused = sorted(seen - words)
+            if unused:
+                errors.append(f"combine omits search blocks {', '.join(unused)}. Reference them or move them to optional.")
         return errors
 
     def validate(self) -> None:
@@ -125,30 +138,18 @@ class Strategy:
             raise StrategyError("; ".join(errors))
 
 
-def _mask_quotes(text: str) -> str:
-    return re.sub(r'"[^"]*"', lambda m: "_" * len(m.group(0)), text)
-
-
 def wrap_term(term: str) -> str:
     """Parenthesise a term that has its own top-level operators, so OR-joining cannot rebind it."""
     stripped = term.strip()
-    if re.search(r"\s(AND|OR|NOT)\s", _mask_groups(stripped)):
-        return f"({stripped})"
-    return stripped
-
-
-def _mask_groups(text: str) -> str:
-    """Blank out quoted phrases, field tags and parenthesised groups (keeps top level only)."""
-    text = re.sub(r'"[^"]*"', lambda m: "_" * len(m.group(0)), text)
-    text = re.sub(r"\[[^\]]*\]", lambda m: "_" * len(m.group(0)), text)
-    out, depth = [], 0
-    for char in text:
-        if char == "(":
+    depth = 0
+    for token in syntax.tokens(stripped):
+        if token == "(":
             depth += 1
-        out.append("_" if depth else char)
-        if char == ")" and depth:
+        elif token == ")":
             depth -= 1
-    return "".join(out)
+        elif depth == 0 and token in OPERATORS:
+            return f"({stripped})"
+    return stripped
 
 
 def block_query(block: Block) -> str:
@@ -168,11 +169,8 @@ def core_query(strategy: Strategy, *, exclude: str | None = None) -> str:
 
 def apply_limits(query: str, limits: list[Limit]) -> str:
     for limit in limits:
-        clause = limit.clause.strip()
-        if clause.upper().startswith("NOT "):
-            query = f"({query}) NOT ({clause[4:].strip()})"
-        else:
-            query = f"({query}) AND ({clause})"
+        operator, operand = limit.parts()
+        query = f"({query}) {operator} ({operand})"
     return query
 
 
@@ -204,9 +202,8 @@ def numbered_lines(strategy: Strategy) -> list[dict]:
         lines.append({"n": len(lines) + 1, "text": text, "query": core_query(strategy), "kind": "combine", "block": None})
     current = len(lines)
     for index, limit in enumerate(strategy.limits):
-        clause = limit.clause.strip()
-        is_not = clause.upper().startswith("NOT ")
-        text = f"#{current} NOT {clause[4:].strip()}" if is_not else f"#{current} AND {clause}"
+        operator, operand = limit.parts()
+        text = f"#{current} {operator} {wrap_term(operand)}"
         query = apply_limits(core_query(strategy), strategy.limits[: index + 1])
         lines.append({"n": len(lines) + 1, "text": text, "query": query, "kind": "limit", "block": None})
         current = len(lines)
@@ -270,7 +267,7 @@ def lint(strategy: Strategy, *, concepts: list[dict] | None = None) -> list[dict
             tags = {syntax.field(tag) for tag in _TAG.findall(term)}
             mesh = mesh or bool(tags & {"mh", "majr", "nm"})
             text = text or bool(tags & {"tiab", "ti", "ab", "tw", "ot", "kw"})
-        compound = [t for t in block.terms if re.search(r"\sAND\s", _mask_quotes(t))]
+        compound = [t for t in block.terms if "AND" in syntax.tokens(t)]
         if len(block.terms) >= 2 and 2 * len(compound) >= len(block.terms):
             issues.append({"severity": "warning", "code": "compound_block", "block": block.id,
                            "message": "most terms AND two ideas inside one block: split them into separate concept "
@@ -301,7 +298,7 @@ def lint(strategy: Strategy, *, concepts: list[dict] | None = None) -> list[dict
         for code, message in syntax.problems(full):
             issues.append({"severity": "error", "code": code, "message": message, "location": "final"})
     for index, limit in enumerate(strategy.limits):
-        clause = limit.clause[4:] if limit.clause.startswith("NOT ") else limit.clause
+        _, clause = limit.parts()
         for item in term_issues(clause):
             issues.append({**item, "location": f"limit:{index + 1}"})
         if not limit.rationale:

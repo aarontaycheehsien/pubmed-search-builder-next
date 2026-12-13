@@ -99,3 +99,49 @@ def test_read_json_accepts_a_byte_order_mark(tmp_path):
     path = tmp_path / "round-1.json"
     path.write_bytes(b"\xef\xbb\xbf" + b'{"round": 1}')
     assert read_json(path) == {"round": 1}
+
+
+@pytest.mark.parametrize("args", [
+    (), ("--into", "seeds"), ("--into", "bad.name"),
+    ("--into", "new", "--fraction", "0"), ("--into", "new", "--fraction", "1.2"),
+])
+def test_rejected_split_preserves_both_sets(tmp_path, capsys, args):
+    ws = Workspace.create(tmp_path / "run", "Q")
+    ws.save_set("seeds", "seed", ["1", "2", "3"])
+    ws.save_set("validation", "validation", ["4"])
+    before = ws.sets()
+    code, out = run(capsys, "--workspace", str(ws.root), "set", "split", "seeds", *args)
+    assert code == 1 and not out["ok"]
+    assert ws.sets() == before
+
+
+def test_interrupted_split_keeps_source_and_rolls_back_destination(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    ws = Workspace.create(tmp_path / "run", "Q")
+    ws.save_set("seeds", "seed", ["1", "2", "3"], note="keep this note")
+    before = ws.sets()
+    replace = Path.replace
+
+    def interrupt(path, target):
+        if target == ws.set_path("seeds"):
+            assert ws.get_set("validation")["pmids"] == ["2"]
+            raise OSError("interrupted")
+        return replace(path, target)
+
+    monkeypatch.setattr(Path, "replace", interrupt)
+    with pytest.raises(OSError, match="interrupted"):
+        ws.split_set("seeds", "validation", ["2"], source="test")
+    assert ws.sets() == before
+
+
+def test_split_only_uses_unmined_records(tmp_path, capsys):
+    ws = Workspace.create(tmp_path / "run", "Q")
+    ws.save_set("seeds", "seed", ["1", "2", "3"], source="user")
+    ws.record_mining(["1", "2"])
+    code, _ = run(capsys, "--workspace", str(ws.root), "set", "split", "seeds")
+    assert code == 0 and ws.get_set("validation")["pmids"] == ["3"]
+    assert ws.get_set("seeds")["source"] == "user"
+    before = ws.sets()
+    code, out = run(capsys, "--workspace", str(ws.root), "set", "split", "seeds", "--into", "other")
+    assert code == 1 and "unmined" in out["error"] and ws.sets() == before

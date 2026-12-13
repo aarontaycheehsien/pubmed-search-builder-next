@@ -111,14 +111,14 @@ build these sets before drafting (skip at `quick` depth when there are no seeds)
     concepts: `psb eval` warns when one review supplies most independent records.
   - precise pilot searches, with `psb sample --purpose pilot`.
   - `psb neighbors`.
-  - At `thorough` depth, `psb known profile` shows OpenAlex topics and decades of the result
-    with no known record, and a frame sample (`psb sample --source openalex --purpose frame
-    --topic T...`) gives recall within a topic frame: screen every sampled record and add every
-    include to a `validation` set before looking at retrieval.
+  - At `thorough` depth, draw a frame sample with `psb sample --source openalex --purpose frame
+    --topic T...`. Screen every sampled record and add every include to a `validation` set
+    before looking at retrieval.
 
   Screen candidates against the eligibility criteria before they enter a set. Record every
   decision with `psb screen --include ... --exclude ... --uncertain ...`.
 - With 10 or more development records, hold some out: `psb set split seeds --fraction 0.3`.
+  Split before mining and use a fresh `--into` name if `validation` already exists.
 
 Seeds and screened records may change vocabulary and even which concepts are AND-ed. They may
 never change eligibility. If a record looks relevant but falls outside the scope, ask the user.
@@ -142,12 +142,18 @@ Draft each `optional` concept the same way, under `optional` in `strategy.json` 
 a block). Give it the broad descriptive layer a fragile concept needs. An optional block is
 never part of the query.
 
+If you use `combine`, reference every searched block by its ID. Write each required limit
+in `strategy.json` under `limits` as an object with a `clause` and a `rationale`.
+
 ### 5. Test and revise
 
 Run `psb eval --note "<what changed and why>"` after every meaningful change. It reports lint
 and translation problems, a count for every line, recall per set, which blocks miss which
 records, leave-one-block-out ablation, and what changed since the previous version.
 
+- At `thorough` depth, once you have a draft and known records, run `psb known profile`.
+  Use gaps in OpenAlex topics and decades to find additional candidates. Screen them as
+  in step 3 and run `psb eval` again if you change the known sets.
 - Read `known_without_keyword_search` before you believe a recall figure. Records your own
   searches found use your own words; only user seeds and a review's reference list can show
   what the strategy misses, and only those held out of the build give a lower bound on recall.
