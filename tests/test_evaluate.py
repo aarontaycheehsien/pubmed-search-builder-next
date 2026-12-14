@@ -173,6 +173,16 @@ def test_lossless_optional_block_on_keyword_found_records_reports_the_loss_as_un
     assert evaluate(ws)["optional_blocks"][0]["known"]["by_route"]["without_keyword_search"]["retrieved_now"] == 0
 
 
+def test_exposed_cohort_does_not_supply_an_optional_block_bound(make_ws):
+    ws, _ = optional_setup(make_ws, pmids=("1", "2"))
+    ws.save_set("seeds", "validation", ["1", "2"])
+    ws.record_mining(["2"])
+    [row] = evaluate(ws)["optional_blocks"]
+    assert row["known"]["by_route"]["without_keyword_search"]["retrieved_now"] == 2
+    assert row["known"]["loss_upper_95_percent"] is None
+    assert "unmeasured" in row["reading"]
+
+
 def test_optional_block_without_known_records_gives_counts_only(make_ws):
     ws, _ = make_ws(ATOMS)
     write_json(ws.root / "strategy.json", {"blocks": [BLOCKS[0]], "optional": [CHILD]})

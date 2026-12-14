@@ -22,7 +22,7 @@ from pathlib import Path
 
 from . import syntax
 from .strategy import lint
-from .workspace import Workspace, WorkspaceError, measured, normalize_pmids, now, read_json
+from .workspace import Workspace, WorkspaceError, exposed_pmids, measured, normalize_pmids, now, read_json
 
 TOTAL_STEPS = 7
 STEPS = {1: "Intake", 2: "Scope", 3: "Known records", 4: "Vocabulary", 5: "Test & revise", 6: "Critic", 7: "Deliver"}
@@ -143,7 +143,12 @@ def _recall(evaluation: dict) -> str:
     parts = []
     for name in _set_order(sets):
         data = sets[name]
-        parts.append(f"{name} {_n(data.get('retrieved'))}/{_n(data.get('in_pubmed'))} ({_pct(data.get('recall_percent'))})")
+        part = f"{name} {_n(data.get('retrieved'))}/{_n(data.get('in_pubmed'))} ({_pct(data.get('recall_percent'))})"
+        if data.get("development_pmids"):
+            part += f" — {data['independence']}"
+        if original := data.get("pre_exposure"):
+            part += f" (before exposure at v{original['version']}, {original['retrieved']}/{original['in_pubmed']})"
+        parts.append(part)
     return " · ".join(parts)
 
 
@@ -158,6 +163,8 @@ def _free_recall(evaluation: dict) -> list[str]:
     head = f"- Known records found without a keyword search: {_n(free.get('retrieved'))}/{_n(free.get('in_pubmed'))} retrieved"
     held = free.get("held_out") or {}
     if not held.get("in_pubmed"):
+        if (evaluation.get("inputs") or {}).get("exposed_cohorts"):
+            return [head + " · no independent bound. Use a fresh held-out set.", *_tier_lines(evaluation)]
         return [head + " · all were used to build the strategy, so this does not estimate recall", *_tier_lines(evaluation)]
     lines = [head + f" · held out from the build: {_n(held.get('retrieved'))}/{_n(held.get('in_pubmed'))}, so recall is at "
              f"least {_pct(held.get('recall_lower_95_percent'))} (95% bound)"]
@@ -519,8 +526,11 @@ def _screen(ws, data):
 @event("set", 3)
 def _set(ws, data):
     role = data.get("role")
+    use = ROLE_USE.get(role, "unknown role")
+    if role not in DEVELOPMENT_ROLES and data.get("name") in ws.mining_snapshot(ws.sets()).get("exposed_cohorts", {}):
+        use = "development recall only. Use a separate set of fresh records for a held-out assessment"
     lines = [f"Set {data.get('name')} ({role}): {_n(data.get('before', 0))} → {_plural(data.get('after', 0), 'record')}",
-             f"- Use: {ROLE_USE.get(role, 'unknown role')}"]
+             f"- Use: {use}"]
     if data.get("added"):
         lines.append(f"- Added: {_pmids(data['added'])}")
     if data.get("removed"):
@@ -615,9 +625,11 @@ def _optional_lines(evaluation: dict) -> list[str]:
         known = row.get("known")
         if known:
             free = (known.get("by_route") or {}).get("without_keyword_search") or {}
+            sample = known.get("loss_sample") or free
+            label = "eligible for loss bound" if sample != free else "found independently of a keyword search"
             bound = known.get("loss_upper_95_percent")
             text += (f" · known records lost {_n(len(known.get('lost_if_added') or []))} of {_n(known.get('retrieved_now'))}"
-                     f" · found independently of a keyword search: {_n(free.get('retrieved_now'))}"
+                     f" · {label}: {_n(sample.get('retrieved_now'))}"
                      + (f" (95% bound on share lost: {_pct(bound)})" if bound is not None else " (loss unmeasured)"))
         else:
             text += " · no known records to test it against"
@@ -645,6 +657,10 @@ def _terms_miss(ws, data):
     if causes:
         lines.append("- Likely cause, per failing block: "
                      + " · ".join(f"{CAUSE_LABELS.get(k, k)} {_n(v)}" for k, v in sorted(causes.items())))
+    if affected := data.get("exposed_cohorts"):
+        lines.append(f"- Development recall only for {', '.join(affected)}. Held-out bounds exclude each entire set.")
+    if misses:
+        lines.append("- Run psb eval again after diagnosis, even if the query stays the same.")
     lines.append("- Each miss is fixed in its failing block or recorded as out of reach")
     return "Miss diagnosis", lines
 
@@ -848,7 +864,8 @@ def _stage_known(ws, data):
     sets = ws.sets()
     assigned = {p for d in sets.values() if d.get("role") not in DEVELOPMENT_ROLES for p in d.get("pmids", [])}
     development = {p for d in sets.values() if d.get("role") in DEVELOPMENT_ROLES for p in d.get("pmids", [])}
-    development.update(assigned & ws.mined_pmids())
+    evidence = ws.mining_snapshot(sets)
+    development.update(assigned & exposed_pmids(evidence))
     held = assigned - development
     lines = [f"Known relevant records: {_n(len(development))} for development · {_n(len(held))} held out "
              "(validation and benchmark)"]
@@ -856,7 +873,9 @@ def _stage_known(ws, data):
         role = sets[name].get("role")
         members = set(sets[name].get("pmids", []))
         use = ROLE_USE.get(role, "unknown role")
-        if role not in DEVELOPMENT_ROLES and members & development:
+        if role not in DEVELOPMENT_ROLES and name in evidence.get("exposed_cohorts", {}):
+            use = "exposed set, development recall only. Entire set excluded from held-out bounds"
+        elif role not in DEVELOPMENT_ROLES and members & development:
             use = f"{len(members & development)} used for development and excluded from held-out bounds"
         lines.append(f"- {name} ({role}): {_plural(len(members), 'record')} — {use}")
     if not sets:
@@ -948,6 +967,9 @@ def _stage_test(ws, data):
     if not versions:
         raise ProgressError("no evaluated version yet; run psb eval")
     latest = ws.last_evaluation() or versions[-1]["evaluation"]
+    evidence = ws.mining_snapshot(ws.sets())
+    if any(latest.get("inputs", {}).get(k) != evidence.get(k) for k in ("mined_pmids", "exposed_cohorts")):
+        raise ProgressError("mining evidence changed. Run psb eval to update recall")
     first = versions[0]["evaluation"].get("count")
     lost = set()
     for entry in versions:

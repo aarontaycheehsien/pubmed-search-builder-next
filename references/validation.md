@@ -71,4 +71,18 @@ is issued. Previous artifacts are archived, not discarded. `psb status` verifies
 an orphaned file, altered artifact or stale receipt is not a valid delivery. Technical checks and
 automated critique do not establish complete recall or constitute human PRESS peer review.
 
+## Checking an existing workspace after upgrading
+
+Run `psb status` before reusing an earlier delivery. A limit containing Boolean operators
+may now need parentheses in the numbered lines or in the executed query.
+
+- If only the numbered lines changed, run `psb report` to regenerate the audit and receipt.
+- If the query rendering or mining evidence changed, run `psb eval`. Review the changed
+  evidence with `psb critic packet` and `psb critic check`, then run `psb report`.
+- If `mining.jsonl` is damaged, restore the complete file from a trusted backup. Deleting
+  entries could make exposed records appear independent. Validation stays blocked until
+  the log is readable. Run `psb status` again after recovery.
+
+Use the final query only when `psb status` shows `delivery.ok` is true.
+
 Source: [NLM PubMed User Guide: phrases, wildcards, and proximity](https://pubmed.ncbi.nlm.nih.gov/help/).

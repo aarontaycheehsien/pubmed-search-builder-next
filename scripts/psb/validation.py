@@ -63,9 +63,7 @@ def summarize(issues: list[dict], *, complete: bool) -> dict:
 def input_snapshot(ws) -> dict:
     snapshot = {"strategy": ws.strategy().to_dict(), "protocol": ws.protocol(), "sets": ws.sets(),
                 "as_of": ws.pubmed.as_of, "policy_version": POLICY_VERSION}
-    mined = ws.mined_pmids()
-    if mined:
-        snapshot["mined_pmids"] = sorted(mined, key=int)
+    snapshot.update(ws.mining_snapshot(snapshot["sets"]))
     return snapshot
 
 

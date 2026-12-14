@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from conftest import record
+from conftest import FakePubMed, record
 from psb import cli, deliver, progress, validation
 from psb.workspace import write_json
 
@@ -484,9 +484,117 @@ def test_explicit_mining_respects_overlaps_and_records_override(ws, capsys):
     assert validation.digest(validation.input_snapshot(ws)) != before["input_sha256"]
     _, after = psb(capsys, "eval")
     assert after["sets"]["benchmark"]["development_pmids"] == ["2", "3"]
+    assert after["sets"]["benchmark"]["pre_exposure"]["input_sha256"] == before["input_sha256"]
     assert after["known_without_keyword_search"]["held_out"]["in_pubmed"] == 0
     assert "excluded from held-out bounds" in "\n".join(deliver._recall_table(after))
     assert "0 held out" in text(capsys, "progress", "known-records")
+
+
+def test_studying_misses_preserves_baseline_without_selecting_only_the_hits(ws, capsys):
+    from test_guardrails import review as accept_warnings
+
+    ids = [str(i) for i in range(1, 11)]
+    ws.pubmed = FakePubMed({"asthma[tiab]": set(ids[:8]) | {"11"}, "wheeze[tiab]": set(ids[8:])},
+                           {p: record(p, "Wheeze" if p in ids[8:] else "Asthma") for p in ids})
+    ws.save_set("trial", "validation", ids)
+    strategy = {"blocks": [{"id": "asthma", "terms": ["asthma[tiab]"]}]}
+    write_json(ws.root / "strategy.json", strategy)
+    _, before = psb(capsys, "eval")
+    assert before["known_without_keyword_search"]["held_out"] == {
+        "in_pubmed": 10, "retrieved": 8, "recall_lower_95_percent": 49.3}
+    accept_warnings(ws, before)
+    assert deliver.report(ws)["ok"] and deliver.verify_delivery(ws)["ok"]
+
+    _, diagnosis = psb(capsys, "terms", "miss")
+    assert diagnosis["exposed_cohorts"] == ["trial"] and ws.mined_pmids() == {"9", "10"}
+    assert "psb eval" in diagnosis["progress"]["text"]
+    assert not deliver.verify_delivery(ws)["ok"]
+    assert not psb(capsys, "status")[1]["last_eval"]["current"]
+    assert psb(capsys, "progress", "test")[0] == 1
+    _, unchanged = psb(capsys, "eval", "--brief")
+    assert unchanged["review_sha256"] != before["review_sha256"]
+    assert "critic_stale" in {b["code"] for b in deliver.review_gate(ws, deliver.latest_evaluation(ws))["blockers"]}
+    assert unchanged["known_without_keyword_search"]["held_out"] == {
+        "in_pubmed": 0, "retrieved": 0, "recall_lower_95_percent": None}
+    trial = unchanged["sets"]["trial"]
+    assert trial["recall_percent"] == 80.0 and trial["development_pmids"] == ids
+    assert trial["pre_exposure"]["input_sha256"] == before["input_sha256"]
+    assert "development recall" in unchanged["progress"]["text"]
+    assert "0 held out" in text(capsys, "progress", "known-records")
+    assert psb(capsys, "status")[1]["last_eval"]["development_recall"] == ["trial"]
+    text(capsys, "terms", "miss")
+    assert validation.digest(validation.input_snapshot(ws)) == unchanged["input_sha256"]
+
+    strategy["blocks"][0]["terms"].append("wheeze[tiab]")
+    write_json(ws.root / "strategy.json", strategy)
+    _, revised = psb(capsys, "eval")
+    assert revised["sets"]["trial"]["recall_percent"] == 100.0
+    assert revised["sets"]["trial"]["pre_exposure"] == trial["pre_exposure"]
+    assert revised["known_without_keyword_search"]["held_out"]["recall_lower_95_percent"] is None
+    assert "before exposure at v1, 8/10" in text(capsys, "progress", "test")
+    accept_warnings(ws, revised, number=2)
+    assert deliver.report(ws)["ok"] and deliver.verify_delivery(ws)["ok"]
+    audit = (ws.root / "audit.md").read_text(encoding="utf-8")
+    assert "development recall" in audit and "100.0%" in audit and "8/10 records (80.0%)" in audit
+    assert "development recall" in text(capsys, "progress", "deliver")
+
+    # Removing the misses or copying only the hits cannot restore a holdout.
+    ws.save_set("trial", "validation", ids[:8])
+    ws.save_set("copied", "benchmark", ids[:8])
+    ws.save_set("fresh", "validation", ["11"])
+    _, fresh = psb(capsys, "eval")
+    assert fresh["known_without_keyword_search"]["held_out"] == {
+        "in_pubmed": 1, "retrieved": 1, "recall_lower_95_percent": 5.0}
+
+
+def test_miss_filter_records_only_disclosed_records_in_every_overlapping_set(ws, capsys):
+    ws.save_set("one", "validation", ["1", "4"])
+    ws.save_set("other", "benchmark", ["2", "4"])
+    ws.save_set("separate", "validation", ["3", "7"])
+    write_json(ws.root / "strategy.json", STRATEGY)
+    text(capsys, "eval")
+    _, first = psb(capsys, "terms", "miss", "--set", "one")
+    assert first["exposed_cohorts"] == ["one", "other"] and ws.mined_pmids() == {"4"}
+    _, after = psb(capsys, "eval")
+    assert after["known_without_keyword_search"]["held_out"]["in_pubmed"] == 2
+    ws.pubmed.records.pop("7")
+    _, unfetched = psb(capsys, "terms", "miss", "--set", "separate")
+    assert unfetched["misses"] == [] and not unfetched["exposed_cohorts"]
+    assert validation.digest(validation.input_snapshot(ws)) == after["input_sha256"]
+    ws.save_set("one", "validation", ["1"])
+    assert psb(capsys, "terms", "miss")[0] == 1
+
+
+def test_legacy_mining_log_excludes_current_holdout_without_inventing_a_baseline(ws, capsys):
+    ws.save_set("trial", "benchmark", ["1", "4"])
+    write_json(ws.root / "strategy.json", STRATEGY)
+    (ws.root / "mining.jsonl").write_text('{"pmids":["4"]}\n', encoding="utf-8")
+    _, after = psb(capsys, "eval")
+    assert after["known_without_keyword_search"]["held_out"]["recall_lower_95_percent"] is None
+    assert "pre_exposure" not in after["sets"]["trial"]
+    text(capsys, "terms", "miss")
+    assert "pre_exposure" not in psb(capsys, "eval")[1]["sets"]["trial"]
+
+
+def test_empty_mining_log_is_reported_before_first_evaluation(ws, capsys):
+    (ws.root / "mining.jsonl").touch()
+    code, status = psb(capsys, "status")
+    assert code == 0 and any("mining.jsonl is empty" in item for item in status["todo"])
+    assert psb(capsys, "eval")[0] == 1
+
+
+@pytest.mark.parametrize("damage", [b'{"pmids":', b'\xff', b'{"pmids":["1"],"cohorts":{"x":{}}}'])
+def test_damaged_mining_log_leaves_status_readable_and_validation_blocked(ws, capsys, damage):
+    prepared(ws, capsys)
+    text(capsys, "eval")
+    path = ws.root / "mining.jsonl"
+    path.write_bytes(b'{"pmids":["1"]}\n' + damage)
+    code, status = psb(capsys, "status")
+    assert code == 0 and not status["last_eval"]["current"] and not status["last_eval"]["recall"]
+    assert any("mining.jsonl" in s and "line 2" in s and "backup" in s for s in status["todo"])
+    assert psb(capsys, "eval")[0] == 1
+    assert not deliver.report(ws)["ok"] and not deliver.verify_delivery(ws)["ok"]
+    assert path.read_bytes().endswith(damage)
 
 
 def test_reference_cap_reported_even_if_every_selected_pmid_is_excluded(ws, capsys):

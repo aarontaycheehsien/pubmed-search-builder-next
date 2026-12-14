@@ -158,9 +158,14 @@ records, leave-one-block-out ablation, and what changed since the previous versi
   searches found use your own words; only user seeds and a review's reference list can show
   what the strategy misses, and only those held out of the build give a lower bound on recall.
   When there are none, say that recall is not estimated.
-- For every missed known record, run `psb terms miss`, then fix the failing block or record
-  why the record is out of reach. Never explain a miss away without looking. Its `diagnosis`
-  names the likeliest cause for each failing block:
+- Diagnose development misses first with `psb terms miss --set seeds` or another development
+  set. Run `psb terms miss` to investigate all remaining misses after measuring the holdouts.
+  Studying even one validation or benchmark miss moves the **whole affected set** into
+  development, even if the query stays unchanged. The workspace preserves its earlier result.
+  Run `psb eval` again after diagnosis. Report subsequent full-set results as development
+  recall. Use a separate, fresh holdout for a new independent assessment.
+- Fix the failing block or record why the record is out of reach. Use the likely cause
+  in each block's `diagnosis` to decide what to test.
   - `phrase_gap`: the record separates, reorders or shortens a phrase the block has. Test the
     suggested proximity or shorter phrase.
   - `embedded_stem`: the block's word occurs only inside a longer word (`virus*` does not find
@@ -181,12 +186,11 @@ records, leave-one-block-out ablation, and what changed since the previous versi
   reconsider its role in `protocol.json`.
 - `optional_blocks` shows, for each optional block, the count if it were AND-ed, the known
   records that would be lost, and a 95% bound on the share lost. The bound rests only on known
-  records that no keyword search led to; records from pilot searches cannot show what a block
-  loses. Decide with the rule in `references/scope.md`. To AND it, move it to `blocks` and set
+  records found without a keyword search, excluding exposed holdouts. Decide with the rule
+  in `references/scope.md`. To AND it, move it to `blocks` and set
   its role to `search`; otherwise leave it under `optional`, so the audit shows it was tested.
 - A one-block search is a result to measure, not a default. Before you settle on one, test the
   most reliably named unsearched concept as an optional block.
-- Recovering a held-out validation miss makes that set part of development. Say so.
 
 A phrase-index warning is a mandatory review, not proof of zero hits. Read the phrase decision
 tree in `references/validation.md`. Inspect the individual clause's translation; test a justified

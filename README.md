@@ -121,10 +121,14 @@ Classify each known relevant record by source and role, then apply the correspon
 | **`benchmark`** | Eligible studies from a suitable prior review kept separate from development | No | Yes | External relative-recall benchmark |
 
 1. **Classify each record.** Label user-supplied known relevant papers as `seed` and eligible papers discovered during search development as `relevant`. Treat both types as development records. They may inform terminology, strategy refinement, and retrieval testing, but performance on them is development evidence rather than independent validation.
-2. **Create a validation holdout.** When roughly 10 or more development records are available, select some `seed` or `relevant` records for a holdout and reclassify them as `validation`. Remove these records from term mining. They remain available as a more independent retrieval check during evaluation. If inspecting a validation record prompts a strategy change, reclassify it as `relevant` or otherwise treat it as development evidence; it no longer qualifies as independent validation.
-3. **Set aside benchmark records.** Classify eligible studies from a suitable prior review as `benchmark` only if they remain separate from strategy development. Do not use them for term mining or strategy revision before retrieval testing. If a benchmark record is inspected for vocabulary or strategy revision, reclassify it as a development record and no longer treat it as protected benchmark evidence.
+2. **Create a validation holdout.** When roughly 10 or more development records are available, use `psb set split` to hold some out before term mining.
+3. **Set aside benchmark records.** Classify eligible studies from a suitable prior review as `benchmark` when they remain separate from strategy development.
 4. **Test retrieval against each set.** Test candidate and final strategies against the development, validation, and benchmark sets. Keep the results separate so that development performance is not conflated with more independent or external testing.
 5. **Report recall by set.** Report recall separately for the development, validation, and benchmark sets. Retrieving 6/6 development records demonstrates capture of records used to build the strategy; it does not provide independent evidence of 100% recall.
+
+Studying a held-out miss with `psb terms miss` or mining a holdout with `--allow-held-out` makes the whole affected set development evidence. The audit preserves the earlier measurement when available. Run `psb eval` again after diagnosis. A new independent assessment requires a separate set of fresh records. See [holding records out](references/known-records.md#holding-records-out).
+
+**Upgrading an existing workspace?** Run `psb status` before relying on an earlier delivery. Corrected grouping of Boolean limits can change the numbered lines or the query itself. See [how to refresh a stale delivery](references/validation.md#checking-an-existing-workspace-after-upgrading).
 
 ## What you get
 

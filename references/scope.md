@@ -57,7 +57,9 @@ query. `psb eval` reports for it, in `optional_blocks`:
   or from the similar and citing articles of its hits. They name the searched words by
   construction, so they cannot show what a block built on those words would lose, however many
   there are;
-- `known.loss_upper_95_percent`: on the records found without a keyword search only, the largest
+- `known.loss_sample` counts retrieved records found without a keyword search after excluding
+  any exposed validation or benchmark sets. The discovery counts in `known.by_route` stay intact.
+- `known.loss_upper_95_percent` gives the largest
   share of relevant records the block could plausibly lose (0 lost of 10 still allows 26%; of
   20, 14%; of 30, 10%). Null when there are no such records: the loss is then unmeasured;
 - `known.block_recall`: how many known records name the concept at all;
@@ -70,7 +72,7 @@ There are two grounds for AND-ing an optional block (moving it to `blocks` with 
 **On evidence.** All of these hold:
 
 1. no known record is lost, in any set;
-2. at least about 20 known records found without a keyword search are retrieved now;
+2. at least about 20 records are in `known.loss_sample.retrieved_now`;
 3. the result falls by at least a quarter.
 
 The bound is then the measured risk. Report it.

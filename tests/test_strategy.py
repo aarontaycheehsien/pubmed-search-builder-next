@@ -65,6 +65,12 @@ def test_limits_render_not_and_and():
     assert full_query(strategy) == f"(({core_query(strategy)}) NOT ((animals[mh] NOT humans[mh]))) AND (english[la])"
 
 
+def test_lowercase_exclusion_is_blocked_with_a_correction():
+    issues = lint(make(TWO, limits=[{"clause": "not animals[mh]"}]))
+    assert any(i["code"] == "lowercase_operator" and i["severity"] == "error"
+               and i["location"] == "limit:1" and "NOT animals[mh]" in i["message"] for i in issues)
+
+
 def test_wrap_term_only_wraps_top_level_operators():
     assert wrap_term("a[tiab] OR b[tiab]") == "(a[tiab] OR b[tiab])"
     assert wrap_term('"a OR b"[tiab]') == '"a OR b"[tiab]'

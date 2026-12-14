@@ -166,9 +166,9 @@ def _optional_table(evaluation: dict) -> list[str]:
     if not rows:
         return []
     lines = ["### Optional blocks (measured, not searched)", "",
-             "Each row is the effect of AND-ing a concept that is not part of the strategy. Independent records are known "
-             "records that no keyword search led to (user seeds, a review's reference list); only they can show what a "
-             "block would lose, and the 95% bound is the largest share of relevant records it could lose on their evidence.", "",
+             "Each row shows the effect of AND-ing an optional concept. The loss bound uses records found without "
+             "a keyword search, such as user seeds and review references. It excludes exposed validation and benchmark "
+             "sets. The 95% bound is the largest share of relevant records the block could lose on this evidence.", "",
              "| Block | Records now | Records if AND-ed | Known lost / retrieved now | Independent lost / retrieved now | 95% bound on share lost |",
              "|---|---:|---:|---:|---:|---:|"]
     for row in rows:
@@ -177,7 +177,7 @@ def _optional_table(evaluation: dict) -> list[str]:
             continue
         known = row.get("known")
         lost = f"{len(known['lost_if_added'])} / {known['retrieved_now']}" if known else "no known records"
-        free = known["by_route"]["without_keyword_search"] if known else None
+        free = (known.get("loss_sample") or known["by_route"]["without_keyword_search"]) if known else None
         independent = f"{free['lost_if_added']} / {free['retrieved_now']}" if free else "n/a"
         bound = f"{known['loss_upper_95_percent']}%" if known and known.get("loss_upper_95_percent") is not None else "unmeasured"
         lines.append(f"| {row.get('name') or row['id']} ({row['id']}) | {row['count_now']:,} | {row['count_if_added']:,} | {lost} | {independent} | {bound} |")
@@ -193,6 +193,11 @@ def _recall_table(evaluation: dict) -> list[str]:
         independence = data.get("independence", ROLES.get(data["role"], ""))
         rows.append(f"| {name} | {data['role']} ({independence}) | {data['in_pubmed']} | {data['retrieved']} | {recall} "
                     f"| {free.get('retrieved', 'n/a')} / {free.get('in_pubmed', 'n/a')} |")
+    for name, cohort in (evaluation.get("inputs") or {}).get("exposed_cohorts", {}).items():
+        if original := cohort.get("baseline"):
+            percent = f" ({original['recall_percent']}%)" if original["recall_percent"] is not None else ""
+            rows += ["", f"Before exposure, {name} at v{original['version']} retrieved "
+                     f"{original['retrieved']}/{original['in_pubmed']} records{percent}. This is a historical measurement."]
     free = evaluation.get("known_without_keyword_search")
     if free:
         rows += ["", free["reading"]]

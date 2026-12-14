@@ -4,7 +4,7 @@
     strategy.json    the current strategy (see strategy.py)
     sets/<name>.json PMID sets with a role
     records.jsonl    fetched PubMed records, one per line, keyed by PMID
-    mining.jsonl     PMIDs actually used for term mining, even if their set roles change
+    mining.jsonl     PMIDs studied for vocabulary and the holdouts they exposed
     history/         each evaluated strategy version with its evaluation
     critic/          critic packets and rounds
     log.jsonl        every command and NCBI request, appended automatically
@@ -16,6 +16,7 @@ Everything else (reports, audits) is derived from these files and never read bac
 from __future__ import annotations
 
 import datetime as dt
+import errno
 import hashlib
 import json
 import os
@@ -116,6 +117,69 @@ def normalize_pmids(values) -> list[str]:
             if piece not in pmids:
                 pmids.append(piece)
     return pmids
+
+
+def exposed_pmids(inputs: dict) -> set[str]:
+    """A miss is selected by outcome. Removing just that PMID would favour the hits."""
+    exposed = set(inputs.get("mined_pmids", []))
+    for cohort in inputs.get("exposed_cohorts", {}).values():
+        exposed.update(cohort["pmids"])
+    return exposed
+
+
+def _mining_entry(line: bytes) -> tuple[set[str], dict]:
+    """Validate a whole event, including any membership or baseline saved with it."""
+    def checked(ids):
+        if not isinstance(ids, list) or not ids or not all(
+            isinstance(p, str) and p.isascii() and p.isdigit() and int(p) > 0 and not p.startswith("0") for p in ids
+        ):
+            raise ValueError
+        return set(ids)
+
+    entry = json.loads(line)
+    ids = checked(entry["pmids"])
+    cohorts = entry.get("cohorts", {})  # Older entries contain only PMIDs.
+    if not isinstance(cohorts, dict):
+        raise ValueError
+    for cohort in cohorts.values():
+        if ids.isdisjoint(checked(cohort["pmids"])):
+            raise ValueError
+        if "baseline" in cohort:
+            base = cohort["baseline"]
+            hits, total = base["retrieved"], base["in_pubmed"]
+            if not (isinstance(base["version"], int) and isinstance(hits, int) and isinstance(total, int)
+                    and 0 <= hits <= total <= len(cohort["pmids"])
+                    and base["recall_percent"] == (round(100 * hits / total, 1) if total else None)):
+                raise ValueError
+    return ids, cohorts
+
+
+def _publish_split(dev: Path, original: Path, validation: Path, target: Path) -> None:
+    """Never overwrite a concurrent split or remove a destination another writer replaced."""
+    created = None
+    try:
+        try:
+            staged = validation.stat()
+            os.link(validation, target)
+            created = staged
+        except OSError as exc:
+            unsupported = {"EPERM", "ENOSYS", "ENOTSUP", "EOPNOTSUPP", "EXDEV"}
+            # Windows also reports ERROR_INVALID_FUNCTION or ERROR_NOT_SUPPORTED on FAT.
+            if errno.errorcode.get(exc.errno) not in unsupported and getattr(exc, "winerror", None) not in {1, 50}:
+                raise
+            # Some volumes cannot hard-link. Close the exclusive copy before touching the source.
+            with target.open("xb") as handle:
+                created = os.fstat(handle.fileno())
+                handle.write(validation.read_bytes())
+        dev.replace(original)
+    except OSError:
+        if created is not None:
+            try:
+                if os.path.samestat(created, target.lstat()):
+                    target.unlink()
+            except FileNotFoundError:
+                pass
+        raise
 
 
 class Workspace:
@@ -267,15 +331,7 @@ class Workspace:
             dev, validation = Path(staging) / "dev.json", Path(staging) / "validation.json"
             write_json(dev, {**data, "pmids": remaining, "updated": stamp})
             write_json(validation, {"role": "validation", "pmids": held, "source": source, "note": "", "updated": stamp})
-            # Atomic create without overwriting a set created during staging. Even a
-            # crash between publications leaves both copies of the held-out PMIDs.
-            os.link(validation, target)
-            try:
-                dev.replace(original)
-            except OSError:
-                if target.samefile(validation):
-                    target.unlink()
-                raise
+            _publish_split(dev, original, validation, target)
         self.log({"type": "set", "name": name, "role": data["role"], "size": len(remaining)})
         self.log({"type": "set", "name": into, "role": "validation", "size": len(held)})
 
@@ -296,26 +352,66 @@ class Workspace:
                 chosen.update(data["pmids"])
         return sorted(chosen, key=int)
 
-    def record_mining(self, pmids: list[str]) -> None:
-        if pmids:
-            self._append("mining.jsonl", {"pmids": pmids})
+    def record_mining(self, pmids: list[str], *, via: str = "terms rank", evaluation: dict | None = None) -> list[str]:
+        """Record actual disclosures and freeze each affected holdout before returning vocabulary."""
+        if not pmids:
+            return []
+        sets = self.sets()
+        evidence = self.mining_snapshot(sets)
+        shown = set(pmids)
+        affected = {n: d for n, d in sets.items() if d["role"] not in MINING_ROLES and shown.intersection(d["pmids"])}
+        if affected and evaluation is None:
+            evaluation = self.last_evaluation(measured_only=True)
+        cohorts = {}
+        for name, data in affected.items():
+            cohort = {"pmids": data["pmids"]}
+            # Never substitute a post-exposure measurement for a missing baseline.
+            if (name not in evidence.get("exposed_cohorts", {}) and evaluation and measured(evaluation)
+                    and evaluation.get("inputs", {}).get("sets", {}).get(name) == data and name in evaluation["sets"]):
+                row = evaluation["sets"][name]
+                cohort["baseline"] = {"version": evaluation["version"], "run_date": evaluation["run_date"],
+                                      "input_sha256": evaluation["input_sha256"], "retrieved": row["retrieved"],
+                                      "in_pubmed": row["in_pubmed"], "recall_percent": row["recall_percent"]}
+            cohorts[name] = cohort
+        self._append("mining.jsonl", {"via": via, "pmids": pmids, "cohorts": cohorts})
+        return sorted(affected)
 
     def mined_pmids(self) -> set[str]:
+        return set(self.mining_snapshot({}).get("mined_pmids", []))
+
+    def mining_snapshot(self, sets: dict) -> dict:
         """Fail closed on incomplete mining evidence: an omitted PMID could look independent."""
         path = self.root / "mining.jsonl"
-        if not path.exists():
-            return set()
-        mined = set()
-        with path.open(encoding="utf-8") as handle:
+        try:
+            handle = path.open("rb")
+        except FileNotFoundError:
+            return {}
+        mined, members, baselines = set(), {}, {}
+        with handle:
             for number, line in enumerate(handle, 1):
                 try:
-                    ids = json.loads(line)["pmids"]
-                    if not isinstance(ids, list) or not all(isinstance(p, str) and p.isdigit() for p in ids):
-                        raise ValueError
-                    mined.update(ids)
+                    ids, cohorts = _mining_entry(line)
                 except (KeyError, TypeError, ValueError) as exc:
                     raise WorkspaceError(f"invalid mining.jsonl entry on line {number}") from exc
-        return mined
+                mined.update(ids)
+                for name, cohort in cohorts.items():
+                    members.setdefault(name, set()).update(cohort["pmids"])
+                    if "baseline" in cohort:
+                        baselines.setdefault(name, cohort["baseline"])
+        if not mined:
+            raise WorkspaceError("mining.jsonl is empty")
+        # Retain original members across removals and renames. This also covers older
+        # PMID-only logs and sets created after their records were mined.
+        exposed = mined.union(*members.values())
+        for name, data in sets.items():
+            if data["role"] not in MINING_ROLES and (name in members or exposed.intersection(data["pmids"])):
+                members.setdefault(name, set()).update(data["pmids"])
+        snapshot = {"mined_pmids": sorted(mined, key=int)}
+        if members:
+            snapshot["exposed_cohorts"] = {name: {"pmids": sorted(group, key=int)} for name, group in members.items()}
+            for name, baseline in baselines.items():
+                snapshot["exposed_cohorts"][name]["baseline"] = baseline
+        return snapshot
 
     # -- records -------------------------------------------------------------------------
 

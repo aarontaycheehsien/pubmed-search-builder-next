@@ -117,14 +117,28 @@ Never add unscreened pilot hits or neighbours to a set: they are candidates, not
 When development records reach about 10 or more, run `psb set split seeds --fraction 0.3` (or on
 `relevant`) before mining. The destination must be new. If `validation` already exists,
 choose a separate name with `--into`, for example `--into validation2`. The split samples
-only records that have not already supplied terms.
+only records that have neither supplied terms nor belonged to an exposed holdout.
 
-Do not mine validation or benchmark records. Even with `--set seeds`, overlapping held-out
-PMIDs are excluded. The workspace records the PMIDs used by `terms rank` in `mining.jsonl`.
-Any mined record, including one explicitly exposed with `--allow-held-out`, stays outside
-held-out recall bounds if its role changes. For older runs, this file cannot reconstruct
-past mining. Identify prior use in your audit. If you later add terms because of a validation
-miss, report that the set became part of development.
+`psb terms rank` excludes held-out PMIDs even when they overlap a named development set.
+`psb terms miss --set seeds` limits diagnosis to misses in that set. Check for overlap first.
+Without a filter, `psb terms miss` diagnoses misses across all sets.
+
+Both commands record the PMIDs they actually show or mine in `mining.jsonl`. Diagnosing a
+held-out miss or ranking a holdout with `--allow-held-out` exposes the entire validation or
+benchmark set containing that PMID. Its role stays visible for provenance. The log preserves
+the original members and, when available, the last measured result before first exposure.
+Run `psb eval` again before review, even if the query did not change.
+
+For example, if a query finds 8 of 10 records, studying the two misses cannot turn that
+measurement into 8 of 8. The audit keeps the earlier 8 of 10. Later measurements include
+the entire set as development recall, even if a revision retrieves all 10. The exposed set
+contributes nothing to held-out bounds. Removing the misses or renaming the set cannot
+restore independence. Use fresh records in a separate, newly named set.
+
+Older logs may identify mined PMIDs without the original set membership or measurement.
+The tool excludes current holdouts containing those PMIDs. It cannot infer unlogged
+diagnoses or manual use. Document these in `narrative.md` and move any affected sets
+into development before relying on a new assessment.
 
 ## When you have nothing
 

@@ -21,7 +21,7 @@ from .ncbi import NcbiError
 from . import validation, mesh, syntax
 from .progress import attribution, batches, decisions
 from .strategy import Block, Strategy, block_query, core_query, full_query, lint, numbered_lines, query_with_optional
-from .workspace import MINING_ROLES, ROLES, Workspace, now
+from .workspace import MINING_ROLES, ROLES, Workspace, exposed_pmids, now
 
 # A known record is independent of the searcher's wording when no psb search led to it: the user
 # supplied it, or it is on a review's reference list. A record found by a keyword search names the
@@ -290,8 +290,15 @@ def _optional_reading(entry: dict) -> str:
                 f"({saving}). Keep it out of the search, or broaden it and test again.")
     if entry.get("reduction_percent") is not None and entry["reduction_percent"] < OPTIONAL_MIN_REDUCTION:
         return f"AND-ing this block loses no known record but saves little: {saving}. Leave it out."
-    independent = known["by_route"]["without_keyword_search"]["retrieved_now"]
+    independent = known["loss_sample"]["retrieved_now"]
     bound = known["loss_upper_95_percent"]
+    if independent < known["by_route"]["without_keyword_search"]["retrieved_now"]:
+        risk = f"The 95% upper bound on loss is {bound}%." if bound is not None else "Loss is unmeasured."
+        advice = ("Test the block on fresh records before adding it." if independent < OPTIONAL_MIN_INDEPENDENT
+                  else "Consider adding the block and document the decision.")
+        return (f"AND-ing this block loses none of the {kept} known records retrieved now and {saving}. "
+                f"After excluding exposed sets, {independent} records found without a keyword search remain. "
+                f"{risk} {advice}")
     if independent < OPTIONAL_MIN_INDEPENDENT:
         return (f"AND-ing this block loses none of the {kept} known records retrieved now and {saving}. That is weak "
                 f"evidence: only {independent} of them were found independently of a keyword search (user seeds, a "
@@ -319,13 +326,18 @@ def _optional_entry(pm, strategy, block, result: dict, free_known: set, in_pubme
         lost = sorted(hit_full - kept, key=int)
         in_block = pm.among(block_query(block), in_pubmed) if alone["count"] else set()
         free = hit_full & free_known
+        # Preserve discovery-route counts even when an exposed cohort cannot inform the bound.
+        sample = free.copy()
+        for cohort in result["inputs"].get("exposed_cohorts", {}).values():
+            sample.difference_update(cohort["pmids"])
         by_route = {route: {"retrieved_now": len(members), "lost_if_added": len(members - kept)}
                     for route, members in (("without_keyword_search", free), ("from_keyword_search", hit_full - free))}
         entry["known"] = {
             "retrieved_now": len(hit_full), "lost_if_added": lost,
             "lost_by_set": {name: sorted(set(data.get("pmids", [])) & set(lost), key=int) for name, data in (sets or {}).items()
                             if set(data.get("pmids", [])) & set(lost)},
-            "loss_upper_95_percent": loss_upper_bound(len(free - kept), len(free)),
+            "loss_sample": {"retrieved_now": len(sample), "lost_if_added": len(sample - kept)},
+            "loss_upper_95_percent": loss_upper_bound(len(sample - kept), len(sample)),
             "by_route": by_route,
             "block_recall": {"retrieved": len(in_block), "of": len(in_pubmed), "recall_percent": _recall(len(in_block), len(in_pubmed))},
             "missed_now_but_in_block": sorted(in_block - hit_full, key=int),
@@ -496,7 +508,7 @@ def _measure(ws: Workspace, result: dict, *, term_counts: bool) -> None:
         if not found["count"] and line["kind"] == "term":
             entry["issues"].append({"severity": "warning", "code": "zero_hits", "message": "Zero hits: inspect spelling, restrictions and Boolean role; do not infer redundancy from seeds", "query": query, "translation": found["translation"]})
         lines.append(entry)
-    sets = ws.sets()
+    sets = result["inputs"]["sets"]
     known = sorted({p for data in sets.values() for p in data.get("pmids", [])})
     if not known:
         result["sets"] = {}
@@ -519,8 +531,13 @@ def _measure(ws: Workspace, result: dict, *, term_counts: bool) -> None:
 
     free_known = without_keyword_search(ws, in_pubmed)
     mined = {p for data in sets.values() if data.get("role") in MINING_ROLES for p in data.get("pmids", [])}
-    mined.update(result["inputs"].get("mined_pmids", []))
+    cohorts = result["inputs"].get("exposed_cohorts", {})
+    mined.update(exposed_pmids(result["inputs"]))
     result["known_without_keyword_search"] = _free_recall(free_known, in_pubmed - mined, hit_full)
+    if cohorts and free_known and not (free_known - mined):
+        result["known_without_keyword_search"]["reading"] = (
+            "No unexposed records found without a keyword search remain for a recall bound. "
+            "Use a separate set of fresh held-out records for a new assessment.")
     anchors = anchor_profile(ws, free_known)
     result["known_without_keyword_search"]["anchors"] = anchors
     if _anchor_reading(anchors):
@@ -547,9 +564,14 @@ def _measure(ws: Workspace, result: dict, *, term_counts: bool) -> None:
             "without_keyword_search": {"in_pubmed": len(set(present) & free_known),
                                        "retrieved": len(set(present) & free_known & hit_full)},
         }
-        if data.get("role") not in MINING_ROLES and (used := set(pmids) & mined):
+        if name in cohorts and data.get("role") not in MINING_ROLES:
+            per_set[name]["development_pmids"] = sorted(pmids, key=int)
+            per_set[name]["independence"] = "development recall, entire exposed set excluded from held-out bounds"
+            if "baseline" in cohorts[name]:
+                per_set[name]["pre_exposure"] = cohorts[name]["baseline"]
+        elif data.get("role") not in MINING_ROLES and (used := set(pmids) & mined):
             per_set[name]["development_pmids"] = sorted(used, key=int)
-            per_set[name]["independence"] = f"{len(used)} of {len(pmids)} records used for development, excluded from held-out bounds"
+            per_set[name]["independence"] = f"mixed recall, {len(used)} of {len(pmids)} records used for development and excluded from held-out bounds"
     result["sets"] = per_set
     result["retrieved_known"] = sorted(hit_full)
     result["known_in_pubmed"] = sorted(in_pubmed)
