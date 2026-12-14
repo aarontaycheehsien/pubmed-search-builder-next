@@ -82,6 +82,10 @@ may now need parentheses in the numbered lines or in the executed query.
 - If `mining.jsonl` is damaged, restore the complete file from a trusted backup. Deleting
   entries could make exposed records appear independent. Validation stays blocked until
   the log is readable. Run `psb status` again after recovery.
+- An earlier delivery with an OpenAlex frame sample needs a fresh evaluation, review and
+  report. Older batches may lack the information needed to distinguish a date exclusion
+  from a missing page. If the draw is marked incomplete, repeat it with the original
+  settings and screen the complete sample before estimating recall.
 
 Use the final query only when `psb status` shows `delivery.ok` is true.
 

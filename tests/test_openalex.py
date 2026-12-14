@@ -5,11 +5,11 @@ import json
 import pytest
 
 from conftest import FakeOpenAlex, record
-from psb import cli, deliver, progress
+from psb import cli, deliver, progress, validation
 from psb.cache import Cache
 from psb.evaluate import evaluate
 from psb.http import TransportError
-from psb.openalex import OpenAlex, OpenAlexError, doi_of, normalise_id, pmid_of
+from psb.openalex import MAX_WORKS, OpenAlex, OpenAlexError, doi_of, normalise_id, pmid_of
 from psb.progress import record_batch
 from psb.workspace import write_json
 
@@ -266,14 +266,14 @@ def test_an_origin_published_after_the_as_of_date_is_not_followed(ws, capsys, mo
 def test_search_and_sample_respect_page_size_and_requested_count(method, n, available, expected_pages):
     page_size = min(100, n)
     bodies = [json.dumps({"meta": {"count": available}, "results": [
-        {"id": i} for i in range(start, min(start + page_size, available))]}).encode()
+        {"id": f"W{i + 1}"} for i in range(start, min(start + page_size, available))]}).encode()
               for start in range(0, available, page_size)]
     transport = Transport(bodies)
     client = OpenAlex(transport=transport, api_key="")
     args = {"text": "therapy"} if method == "search" else {"seed": 42}
     rows, count = getattr(client, method)(filters=["type:article"], n=n, **args)
     assert count == available
-    assert [row["id"] for row in rows] == list(range(min(n, available)))
+    assert [row["id"] for row in rows] == [f"W{i + 1}" for i in range(min(n, available))]
     assert len(transport.calls) == expected_pages
     first = transport.calls[0][1]
     assert first["per-page"] == str(page_size)
@@ -281,3 +281,165 @@ def test_search_and_sample_respect_page_size_and_requested_count(method, n, avai
         assert (first["sample"], first["seed"]) == (str(n), "42")
     for number, (_, params, _) in enumerate(transport.calls[1:], start=2):
         assert params == {**first, "page": str(number)}
+
+
+def result_page(total, indices, cursor=None):
+    data = json.loads(page(*indices))
+    data["meta"].update(count=total, next_cursor=cursor)
+    return json.dumps(data).encode()
+
+
+@pytest.mark.parametrize("n", [0, -1, MAX_WORKS + 1, 15_000])
+def test_invalid_page_counts_are_rejected_before_network_access(n):
+    transport = Transport()
+    client = OpenAlex(transport=transport, api_key="")
+    with pytest.raises(OpenAlexError):
+        client.search("therapy", filters=[], n=n)
+    with pytest.raises(OpenAlexError):
+        client.sample(filters=[], n=n, seed=42)
+    with pytest.raises(OpenAlexError):
+        client.citing("W1", limit=n)
+    assert not transport.calls
+
+
+@pytest.mark.parametrize("arguments", [
+    "sample --purpose prior-reviews asthma --n 201", "sample --purpose prior-reviews asthma --n 0",
+    "sample --purpose frame --topic T2 --n 201", f"neighbors W1 --links citedin --max-per-seed {MAX_WORKS + 1}",
+])
+def test_invalid_discovery_counts_do_not_even_fetch_the_origin(ws, capsys, arguments):
+    code, out = psb(capsys, *arguments.split(), "--source", "openalex")
+    assert code == 1 and "between 1 and" in out["error"] and not ws.openalex.calls
+
+
+@pytest.mark.parametrize("purpose", ["frame", "prior-reviews"])
+def test_openalex_cli_returns_distinct_works_across_pages(ws, capsys, purpose):
+    ws.openalex = FakeOpenAlex({f"W{i}": {"pmid": str(i), "type": "review", "topic": ("T2", "School"),
+                                          "title": f"Asthma review {i}"} for i in range(1, 251)})
+    args = ["--topic", "T2"] if purpose == "frame" else ["asthma"]
+    code, out = psb(capsys, "sample", "--source", "openalex", "--purpose", purpose, "--n", "150", *args)
+    assert code == 0 and len(out["records"]) == len({r["pmid"] for r in out["records"]}) == 150
+    assert [p.get("page", "1") for _, p in ws.openalex.calls] == ["1", "2"]
+    if purpose == "frame":
+        assert out["sample"]["complete"] and out["sample"]["received"] == 150
+        assert out["sample"] == progress.batches(ws)[-1]["sample"]
+
+
+@pytest.mark.parametrize("key", ["", "test-only"])
+def test_citations_use_basic_pages_without_a_key_and_cursors_with_one(key):
+    transport = Transport([result_page(225, range(1, 101), "continue"), result_page(225, range(101, 201))])
+    rows, total = OpenAlex(transport=transport, api_key=key).citing("W1", limit=150, until="2020-01-01")
+    assert len(rows) == len({r["id"] for r in rows}) == 150 and total == 225
+    first, second = [p for _, p, _ in transport.calls]
+    assert first["filter"] == "cites:W1,to_publication_date:2020-01-01" and first["sort"] == "cited_by_count:desc"
+    if key:
+        assert first["cursor"] == "*" and second == {**first, "cursor": "continue"}
+    else:
+        assert "cursor" not in first and second == {**first, "page": "2"}
+
+
+def test_search_keeps_first_occurrence_of_canonical_ids_and_refills_in_order():
+    duplicate = json.loads(result_page(310, range(100, 200)))
+    duplicate["results"][0] = {"id": "w100", "display_name": "changed"}
+    transport = Transport([result_page(310, range(1, 101)), json.dumps(duplicate).encode(),
+                           result_page(310, range(200, 300))])
+    rows, total = OpenAlex(transport=transport, api_key="").search("asthma", filters=[], n=200)
+    assert total == 310 and len(transport.calls) == 3
+    assert [pmid_of(r) for r in rows] == [str(i) for i in range(1, 201)]
+
+
+@pytest.mark.parametrize("last", [[], range(101, 121), range(100, 150)])
+def test_partial_draw_withholds_bounds_until_a_complete_retry(ws, capsys, last):
+    transport = Transport([result_page(150, range(1, 101)), result_page(150, last),
+                           result_page(150, range(1, 101)), result_page(150, range(101, 151))])
+    ws.openalex = OpenAlex(transport=transport, cache=Cache(ws.root / ".cache"), api_key="")
+    args = ("sample", "--source", "openalex", "--purpose", "frame", "--topic", "T2", "--n", "150")
+    code, out = psb(capsys, *args)
+    assert code == 1 and "Incomplete" in out["error"] and len(transport.calls) == 2
+    assert "withheld" in out["progress"]["text"] and not out["sample"]["complete"]
+    assert out["sample"]["received"] == 100 + len(last)
+    ids = [str(i) for i in range(1, 151)]
+    progress.record_screening(ws, include=["1"], exclude=ids[1:], reason="tested")
+    ws.save_set("trial", "validation", ["1"])
+    ev = evaluate(ws)
+    frame = ev["known_from_frame_sample"]
+    assert frame["incomplete_batches"] == ["C1"] and not frame["unscreened"]
+    assert frame["recall_percent"] is None and frame["recall_lower_95_percent"] is None
+    assert "incomplete" in " ".join(deliver._recall_table(ev))
+    assert "recall not estimated" in " ".join(progress._tier_lines(ev))
+    code, out = psb(capsys, *args)
+    assert code == 0 and out["sample"]["complete"] and len(transport.calls) == 4
+    assert validation.digest(validation.input_snapshot(ws)) != ev["input_sha256"]
+    frame = evaluate(ws)["known_from_frame_sample"]
+    assert frame["sampled"] == 150 and not frame["incomplete_batches"]
+    assert frame["recall_lower_95_percent"] == 5.0
+
+
+def test_smaller_frame_and_date_exclusions_are_explained(ws, capsys, monkeypatch):
+    monkeypatch.setenv("PSB_AS_OF", "2022-01-01")
+    monkeypatch.setattr(ws.pubmed, "existing", lambda ids: set(ids) - {"9"})
+    code, out = psb(capsys, "sample", "--source", "openalex", "--purpose", "frame", "--topic", "T2", "--n", "150")
+    assert code == 0 and len(out["records"]) == 4
+    assert out["sample"] == {"requested": 150, "expected": 5, "received": 5, "unique_works": 5, "unique_pmids": 5,
+                             "eligible": 4, "outside_window": ["9"], "complete": True, "errors": []}
+
+
+def test_legacy_frame_shortfall_is_not_treated_as_a_complete_sample(ws):
+    record_batch(ws, "openalex:frame", "frame", ["1"], total=150,
+                 query="OpenAlex frame: primary_topic.id:T2,has_pmid:true (sample 150, seed 1)")
+    progress.record_screening(ws, include=["1"], reason="eligible")
+    ws.save_set("trial", "validation", ["1"])
+    frame = evaluate(ws)["known_from_frame_sample"]
+    assert frame["incomplete_batches"] == ["C1"] and frame["recall_lower_95_percent"] is None
+
+
+def test_paging_budget_does_not_silently_drop_search_results(ws, capsys, monkeypatch):
+    monkeypatch.setattr("psb.openalex.MAX_PAGES", 2)
+    transport = Transport([result_page(900, range(1, 101)), result_page(900, range(100, 200))])
+    ws.openalex = OpenAlex(transport=transport, api_key="")
+    code, out = psb(capsys, "sample", "--source", "openalex", "--purpose", "prior-reviews", "--n", "200", "asthma")
+    assert code == 0 and len(transport.calls) == 2 and len(out["records"]) == 199
+    assert "199 of 200" in out["warning"] and out["warning"] in out["progress"]["text"]
+
+
+def test_anonymous_citation_shortfall_is_visible_in_cli(ws, capsys):
+    transport = Transport([json.dumps(ws.openalex.store["W1"]).encode(), result_page(900, range(100, 200)),
+                           result_page(900, [])])
+    ws.openalex = OpenAlex(transport=transport, api_key="")
+    code, out = psb(capsys, "neighbors", "W1", "--source", "openalex", "--links", "citedin",
+                    "--max-per-seed", "150", "--limit", "150")
+    assert code == 0 and len(transport.calls) == 3 and out["shown"] == 100
+    assert "100 of 150" in out["warning"] and out["warning"] in out["progress"]["text"]
+
+
+def test_sample_checks_pmid_mapping_and_changed_counts_even_with_enough_works(ws, capsys):
+    final = json.loads(result_page(151, range(101, 151)))
+    final["results"][0]["ids"] = {}
+    final["results"][1]["ids"]["pmid"] = "1"
+    ws.openalex = OpenAlex(transport=Transport([result_page(150, range(1, 101)), json.dumps(final).encode()]), api_key="")
+    code, out = psb(capsys, "sample", "--source", "openalex", "--purpose", "frame", "--topic", "T2", "--n", "150")
+    assert code == 1 and out["sample"]["unique_works"] == 150 and out["sample"]["eligible"] == 148
+    assert "changed the sample count" in out["error"] and "2 missing or repeated PMIDs" in out["error"]
+    assert evaluate(ws)["known_from_frame_sample"]["recall_lower_95_percent"] is None
+
+
+def test_complete_draws_survive_retries_and_only_frame_screening_changes_the_snapshot(ws):
+    query = "OpenAlex frame: primary_topic.id:T2,has_pmid:true (sample 2, seed 1)"
+    for ids in (["1", "2"], ["3"], ["1", "3"]):
+        record_batch(ws, "openalex:frame", "frame", ids, total=2, query=query)
+    before = validation.input_snapshot(ws)
+    assert [d["batch"] for d in before["frame"]["draws"]] == ["C1", "C3"]
+    progress.record_screening(ws, include=["4"], reason="unrelated")
+    assert validation.input_snapshot(ws) == before
+    progress.record_screening(ws, include=["2"], reason="in first draw")
+    assert validation.input_snapshot(ws) != before
+    frame = evaluate(ws)["known_from_frame_sample"]
+    assert frame["sampled"] == 3 and frame["screened_in"] == 1 and not frame["incomplete_batches"]
+
+
+def test_invalid_work_id_does_not_poison_page_cache(tmp_path):
+    transport = Transport([b'{"meta":{"count":1},"results":[{}]}', page(1)])
+    client = OpenAlex(transport=transport, api_key="", cache=Cache(tmp_path))
+    with pytest.raises(OpenAlexError, match="valid ID"):
+        client.search("asthma", filters=[], n=1)
+    rows, _ = client.search("asthma", filters=[], n=1)
+    assert pmid_of(rows[0]) == "1" and len(transport.calls) == 2

@@ -112,7 +112,9 @@ build these sets before drafting (skip at `quick` depth when there are no seeds)
   - precise pilot searches, with `psb sample --purpose pilot`.
   - `psb neighbors`.
   - At `thorough` depth, draw a frame sample with `psb sample --source openalex --purpose frame
-    --topic T...`. Screen every sampled record and add every include to a `validation` set
+    --topic T...`. If the draw is incomplete, repeat it with `psb --no-cache sample` using the
+    same topic, size, seed and date window. Withhold frame recall until the draw is complete.
+    Screen every sampled record and add every include to a `validation` set
     before looking at retrieval.
 
   Screen candidates against the eligibility criteria before they enter a set. Record every

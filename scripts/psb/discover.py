@@ -15,12 +15,13 @@ from __future__ import annotations
 import random
 
 from . import progress
-from .openalex import OpenAlexError, brief, doi_of, normalise_id, pmid_of, topic_of, work_id
+from .openalex import OpenAlexError, brief, check_count, doi_of, normalise_id, pmid_of, topic_of, work_id
 from .strategy import full_query
 from .workspace import Workspace, normalize_pmids
 
 LINKS = ("refs", "citedin")
 FRAME_MAX = 200
+PRIOR_REVIEWS_MAX = 200
 PROFILE_SLICES = 10
 GAP_MIN_SHARE = 5.0
 GAP_MIN_RECORDS = 3
@@ -68,11 +69,14 @@ def neighbors(ws: Workspace, identifiers: list[str], *, links: list[str], max_pe
     unknown = [l for l in links if l not in LINKS]
     if unknown:
         raise OpenAlexError(f"unknown OpenAlex link {unknown[0]!r}; use {', '.join(LINKS)}")
+    if "citedin" in links:
+        check_count(max_per_seed, label="--max-per-seed for OpenAlex citations")
     oa = ws.openalex
     until = ws.as_of()
     known = {p for d in ws.sets().values() for p in d.get("pmids", [])}
     scores: dict[str, dict] = {}
     origins, not_found, no_refs, after = [], [], [], []
+    shortfalls = []
     outside: dict[str, dict] = {}
     for ident in identifiers:
         work = oa.work(ident)
@@ -94,7 +98,9 @@ def neighbors(ws: Workspace, identifiers: list[str], *, links: list[str], max_pe
                     continue
                 linked = oa.by_ids(refs)
             else:
-                linked, _ = oa.citing(work_id(work), limit=max_per_seed, until=until)
+                linked, total = oa.citing(work_id(work), limit=max_per_seed, until=until)
+                if len(linked) < min(total, max_per_seed):
+                    shortfalls.append(f"{label} returned {len(linked)} of {min(total, max_per_seed)} expected citing works")
             mapped, unmapped = _to_pmids(ws, linked)
             for work_row in unmapped:
                 outside.setdefault(work_id(work_row), brief(work_row))
@@ -118,6 +124,8 @@ def neighbors(ws: Workspace, identifiers: list[str], *, links: list[str], max_pe
         body["note"] += (" OpenAlex holds no reference list for " + ", ".join(no_refs) + ". That means no list was "
                          "deposited, not that the work has no references: try PubMed (psb neighbors <PMID> --links refs), "
                          "another review, or ask the user for the included studies.")
+    if shortfalls:
+        body["warning"] = "Incomplete OpenAlex citations. " + ". ".join(shortfalls)
     if not_found:
         body["not_found"] = not_found
     if after:
@@ -134,7 +142,8 @@ def neighbors(ws: Workspace, identifiers: list[str], *, links: list[str], max_pe
                  "shown": len(rows), "exclude_known": exclude_known, "index": "openalex",
                  "per_link": {link: sum(1 for e in candidates if link in e["links"]) for link in links},
                  "known": sum(1 for p in scores if p in in_sets and p not in own),
-                 "not_in_pubmed": len(outside), "no_reference_list": no_refs, "not_found": not_found}
+                 "not_in_pubmed": len(outside), "no_reference_list": no_refs, "not_found": not_found,
+                 "warning": body.get("warning")}
         if rows:
             found["batch"] = progress.record_batch(
                 ws, "openalex:" + ",".join(links), progress.neighbors_label(links, origins, found["sets"], "openalex"),
@@ -155,6 +164,7 @@ def reference_counts(ws: Workspace, pmids: list[str]) -> dict:
 
 def prior_reviews(ws: Workspace, text: str, *, n: int) -> dict:
     """Reviews in OpenAlex, including those outside PubMed. Only their reference lists are independent."""
+    check_count(n, PRIOR_REVIEWS_MAX, "--n for an OpenAlex prior-review search")
     filters = ["type:review"]
     if ws.as_of():
         filters.append(f"to_publication_date:{ws.as_of()}")
@@ -167,8 +177,12 @@ def prior_reviews(ws: Workspace, text: str, *, n: int) -> dict:
                      "psb neighbors <PMID, DOI or OpenAlex ID> --links refs --source openalex, then screen. Reviews with "
                      "no PMID are outside PubMed, but their reference lists are still usable.")}
 
+    if len(rows) < min(n, total):
+        body["warning"] = f"Incomplete OpenAlex search. Received {len(rows)} of {min(n, total)} expected reviews."
+
     def data() -> dict:
-        found = {"query": f"OpenAlex: {text} ({', '.join(filters)})", "count": total, "shown": len(rows), "retstart": 0}
+        found = {"query": f"OpenAlex: {text} ({', '.join(filters)})", "count": total, "shown": len(rows), "retstart": 0,
+                 "warning": body.get("warning")}
         if rows:
             found["batch"] = progress.record_batch(ws, "openalex:prior-reviews",
                                                    f"{progress.PURPOSES['prior-reviews']} (OpenAlex) {progress.code(progress.clean(text, 80))}",
@@ -181,19 +195,23 @@ def frame_sample(ws: Workspace, topics: list[str], *, n: int, seed: int) -> dict
     """A seeded random sample of PubMed records in one or two OpenAlex topics."""
     if not topics:
         raise OpenAlexError("a frame sample needs --topic (an OpenAlex topic ID such as T10102)")
-    if not 1 <= n <= FRAME_MAX:
-        raise OpenAlexError(f"--n must be between 1 and {FRAME_MAX} for a frame sample")
+    check_count(n, FRAME_MAX, "--n for a frame sample")
     ids = [t.strip().rsplit("/", 1)[-1].upper() for t in topics]
     filters = [f"primary_topic.id:{'|'.join(ids)}", "has_pmid:true"]
     if ws.as_of():
         filters.append(f"to_publication_date:{ws.as_of()}")
-    works, total = ws.openalex.sample(filters=filters, n=n, seed=seed)
-    mapped = {pmid_of(w): w for w in works if pmid_of(w)}
+    draw = {}
+    works, total = ws.openalex.sample(filters=filters, n=n, seed=seed, stats=draw)
+    mapped = {p: w for w in works if (p := pmid_of(w))}
+    if len(mapped) != len(works):
+        draw["errors"].append(f"{len(works) - len(mapped)} missing or repeated PMIDs")
     dated = _dated(ws, mapped)
+    draw.update(unique_pmids=len(mapped), eligible=len(dated), outside_window=sorted(mapped.keys() - dated, key=int),
+                complete=not draw["errors"])
     rows = [{"pmid": p, "year": w.get("publication_year"), "title": w.get("display_name") or ""}
             for p, w in sorted(mapped.items(), key=lambda kv: int(kv[0])) if p in dated]
     query = f"OpenAlex frame: {','.join(filters)} (sample {n}, seed {seed})"
-    body = {"ok": True, "source": "openalex", "count": total, "records": rows,
+    body = {"ok": draw["complete"], "source": "openalex", "count": total, "records": rows, "sample": draw,
             "note": ("Screen every record here against the eligibility criteria, and add every include to a held-out "
                      "set (psb set add frame ... --role validation --source \"OpenAlex frame sample\") before you look "
                      "at whether the strategy retrieves it. psb eval reports recall within the frame only when every "
@@ -201,13 +219,15 @@ def frame_sample(ws: Workspace, topics: list[str], *, n: int, seed: int) -> dict
     if ws.protocol().get("depth") != "thorough":
         body["note"] += " A frame sample costs screening time; it is meant for thorough depth."
 
-    def data() -> dict:
-        found = {"query": query, "count": total, "shown": len(rows), "retstart": 0}
-        if rows:
-            found["batch"] = progress.record_batch(ws, "openalex:frame", f"{progress.PURPOSES['frame']} {progress.code(progress.clean(query, 80))}",
-                                                   [r["pmid"] for r in rows], total=total, query=query)["batch"]
-        return found
-    return progress.attach(body, ws, "search:frame", data)
+    if not draw["complete"]:
+        body["error"] = "Incomplete OpenAlex sample. " + ". ".join(draw["errors"]) + "."
+        body["note"] = "Retry the same sample with --no-cache before screening. Frame recall is withheld."
+    # Persist even an empty, incomplete response. Failure here must reach the caller,
+    # outside the best-effort progress renderer.
+    batch = progress.record_batch(ws, "openalex:frame", f"Frame sample {progress.code(progress.clean(query, 80))}",
+                                  [r["pmid"] for r in rows], total=total, query=query, sample=draw)
+    return progress.attach(body, ws, "search:frame", {"query": query, "count": total, "shown": len(rows),
+                           "batch": batch["batch"], "sample": draw, "warning": body.get("error")})
 
 
 def _share(count: int, total: int) -> float:

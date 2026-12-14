@@ -19,7 +19,7 @@ from functools import cache
 
 from .ncbi import NcbiError
 from . import validation, mesh, syntax
-from .progress import attribution, batches, decisions
+from .progress import attribution, batches, decisions, frame_counts
 from .strategy import Block, Strategy, block_query, core_query, full_query, lint, numbered_lines, query_with_optional
 from .workspace import MINING_ROLES, ROLES, Workspace, exposed_pmids, now
 
@@ -37,7 +37,6 @@ REFERENCE_ROUTES = {"neighbors:refs", "openalex:refs"}
 # from is independent they are reported as their own tier, never pooled into the recall bound.
 FORWARD_ROUTES = {"neighbors:citedin", "openalex:citedin"}
 # A seeded random sample from an OpenAlex frame, screened before retrieval is checked.
-FRAME_ROUTES = {"openalex:frame"}
 ANCHOR_CONCENTRATION = 60.0
 ANCHOR_MIN_RECORDS = 5
 SUPPLIED = "supplied directly"
@@ -177,32 +176,34 @@ def _citation_tier(cited: set[str], held_out: set[str], hit: set[str]) -> dict:
                         "of the recall bound.") if cited else "No known record came from forward citations of independent records."}
 
 
-def frame_estimate(ws: Workspace, sets: dict, in_pubmed: set[str], hit: set[str], mined: set[str]) -> dict | None:
+def frame_estimate(inputs: dict, in_pubmed: set[str], hit: set[str], mined: set[str]) -> dict | None:
     """Recall within an OpenAlex frame, from a random sample screened before retrieval was checked.
 
     Membership is any frame batch, not the earliest batch: a frame record that a pilot happened to
     show first must still count, or the sample would lose the records the wording already finds.
     """
-    sampled: set[str] = set()
-    for batch in batches(ws):
-        if str(batch.get("via")) in FRAME_ROUTES:
-            sampled.update(str(p) for p in batch.get("pmids") or [])
-    if not sampled:
+    frame = inputs.get("frame")
+    if not frame:
         return None
-    screened = decisions(ws)
-    included = {p for p in sampled if (screened.get(p) or {}).get("decision") == "include"}
-    in_sets = {p for d in sets.values() for p in d.get("pmids", [])}
+    sampled = {p for draw in frame["draws"] for p in draw["pmids"]}
+    incomplete = [draw["batch"] for draw in frame["draws"]
+                  if not draw["sample"]["complete"] or len(set(draw["pmids"])) != draw["sample"]["eligible"]]
+    screened = frame["screened"]
+    included = {p for p in sampled if screened.get(p) == "include"}
+    in_sets = {p for d in inputs["sets"].values() for p in d.get("pmids", [])}
     present = included & in_pubmed
     unscreened = len(sampled - screened.keys())
     missing = sorted(included - in_sets, key=int)
     developed = sorted(present & mined, key=int)
-    complete = not (unscreened or missing or developed)
+    complete = not (incomplete or unscreened or missing or developed)
     bound = loss_upper_bound(len(present - hit), len(present)) if complete else None
     estimate = {
         "sampled": len(sampled),
+        "draws": [{"batch": d["batch"], **d["sample"]} for d in frame["draws"]],
+        "incomplete_batches": incomplete,
         "screened": len(sampled) - unscreened,
         "unscreened": unscreened,
-        "uncertain": sum(1 for p in sampled if (screened.get(p) or {}).get("decision") == "uncertain"),
+        "uncertain": sum(1 for p in sampled if screened.get(p) == "uncertain"),
         "screened_in": len(included),
         "missing_from_sets": missing,
         "used_for_development": developed,
@@ -211,8 +212,14 @@ def frame_estimate(ws: Workspace, sets: dict, in_pubmed: set[str], hit: set[str]
         "recall_percent": _recall(len(present & hit), len(present)) if complete else None,
         "recall_lower_95_percent": None if bound is None else round(100 - bound, 1),
     }
-    parts = []
-    if unscreened or missing:
+    parts = [f"{draw['batch']} — {frame_counts(draw)}" for draw in estimate["draws"]]
+    if incomplete:
+        for draw in estimate["draws"]:
+            if draw.get("errors"):
+                parts.append(f"{draw['batch']} — " + ". ".join(draw["errors"]) + ".")
+        parts.append(f"OpenAlex sampling is incomplete for {', '.join(incomplete)}. Repeat the same draw with "
+                     "psb --no-cache sample before estimating frame recall.")
+    elif unscreened or missing:
         parts.append(f"Screening or set assignment is incomplete ({unscreened} unscreened, "
                      f"{len(missing)} included but missing from sets). Screen every sampled record and add "
                      "every included record to a held-out set before estimating recall.")
@@ -227,7 +234,9 @@ def frame_estimate(ws: Workspace, sets: dict, in_pubmed: set[str], hit: set[str]
         parts.append("No included records are in PubMed within the search window.")
     if estimate["uncertain"]:
         parts.append(f"The estimate excludes records marked uncertain ({estimate['uncertain']}).")
-    estimate["reading"] = " ".join(parts) or "No frame record has been screened in yet."
+    if complete and not included:
+        parts.append("No frame record has been screened in yet.")
+    estimate["reading"] = " ".join(parts)
     return estimate
 
 
@@ -513,7 +522,7 @@ def _measure(ws: Workspace, result: dict, *, term_counts: bool) -> None:
     if not known:
         result["sets"] = {}
         result["note"] = "no PMID sets: recall not measured (add seeds, relevant, validation or benchmark sets)"
-        frame = frame_estimate(ws, sets, set(), set(), set())
+        frame = frame_estimate(result["inputs"], set(), set(), set())
         if frame:
             result["known_from_frame_sample"] = frame
         _measure_optional(ws, strategy, result)
@@ -544,7 +553,7 @@ def _measure(ws: Workspace, result: dict, *, term_counts: bool) -> None:
         result["known_without_keyword_search"]["reading"] += " " + _anchor_reading(anchors)
     cited = citation_from_independent(ws, in_pubmed) - free_known
     result["known_from_citation_of_independent"] = _citation_tier(cited, in_pubmed - mined, hit_full)
-    frame = frame_estimate(ws, sets, in_pubmed, hit_full, mined)
+    frame = frame_estimate(result["inputs"], in_pubmed, hit_full, mined)
     if frame:
         result["known_from_frame_sample"] = frame
     per_set = {}

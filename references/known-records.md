@@ -70,7 +70,9 @@ Budget: screen at most about 150 candidates at `standard` and 400 at `thorough`.
      index has no deposited list, not no references: use its tables or ask the user.
    - `psb sample --source openalex --purpose prior-reviews "<topic words>"` searches OpenAlex for
      reviews, including those in education, social science and nursing venues outside PubMed.
-     The review is found by keyword; its reference list is still independent.
+     Request 1 to 200 reviews with `--n`. A review found by keyword can still supply an
+     independent reference list. Check the warning if OpenAlex returns fewer distinct
+     reviews than expected.
    - One review's reference list gives a benchmark with that review's scope. When `psb eval`
      reports that one review supplies more than 60% of the records found through reference
      lists, add a second review that covers a different searched concept.
@@ -79,6 +81,10 @@ Budget: screen at most about 150 candidates at `standard` and 400 at `thorough`.
    hits are for mining vocabulary. They cannot validate the strategy or an optional block.
 3. **Neighbours.** `psb neighbors --set seeds --links similar,citedin --exclude-known` ranks
    records linked to several known records first. Screen before use.
+   For OpenAlex forward citations, use `--source openalex --links citedin`. Set both
+   `--max-per-seed 150` and `--limit 150` to fetch up to 150 works per seed and display
+   up to 150 candidates. The client limits each list to 25 pages of 100 works. Without
+   an API key it uses numbered pages within the shared anonymous budget.
 4. **Where the known set is thin** (`thorough`, after the first draft in step 5).
    `psb known profile` compares the OpenAlex
    topics and decades of the known set with a spread sample of the current result, and names
@@ -94,6 +100,18 @@ Budget: screen at most about 150 candidates at `standard` and 400 at `thorough`.
    It withholds percentages and bounds in either case and when a screened-in record in the
    search window was used for development. Records marked uncertain remain outside the estimate.
 
+   Request 1 to 200 works. Check `sample.complete` before screening. The command reports
+   how many works were requested, expected, received and distinct, how many distinct PMIDs
+   they yielded, and how many were in the PubMed date window. A smaller available population
+   or documented date exclusions can legitimately reduce the screening count.
+
+   Missing pages, duplicate works, missing or repeated PMIDs, and inconsistent sample counts
+   make the draw incomplete. The command returns an error and saves the evidence. Repeat the
+   same command with `--no-cache` before `sample`, keeping the topic, window, size and seed
+   unchanged. A successful retry replaces the incomplete draw. Earlier complete draws remain
+   part of the assessment. Re-run `psb eval` after screening. Frame draws and their screening
+   decisions affect review and delivery checks.
+
 ## Screening candidates
 
 Screen each candidate's title and abstract (`psb fetch <pmids> --abstracts`) against the
@@ -105,9 +123,8 @@ Screen each candidate's title and abstract (`psb fetch <pmids> --abstracts`) aga
 
 Record every decision, including excludes and uncertain records:
 `psb screen --include ... --exclude ... --uncertain ... --reason "..."`. For a reason per
-record, pass `--file decisions.json`, a list of `{pmid, decision, reason}`. The record only feeds
-the progress messages: the screening counts, the source of each candidate and the budget used.
-It never adds a record to a set.
+record, pass `--file decisions.json`, a list of `{pmid, decision, reason}`. Decisions feed
+the screening summaries and the frame assessment. Screening never adds a record to a set.
 
 Add includes with `psb set add relevant ... --role relevant --source "similar articles of seeds"`.
 Never add unscreened pilot hits or neighbours to a set: they are candidates, not evidence.

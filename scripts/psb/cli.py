@@ -529,7 +529,7 @@ def cmd_cache(args) -> dict:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="psb", description="PubMed search builder tools")
     parser.add_argument("--workspace", help="run workspace (default: nearest directory with protocol.json)")
-    parser.add_argument("--no-cache", action="store_true", help="bypass the workspace NCBI cache")
+    parser.add_argument("--no-cache", action="store_true", help="bypass the workspace NCBI and OpenAlex caches")
     parser.add_argument("--env-file", help="read NCBI settings from this file instead of the skill's .env")
     sub = parser.add_subparsers(dest="command", required=True)
 

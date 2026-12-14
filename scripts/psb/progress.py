@@ -8,8 +8,8 @@ a random source or the message sequence number.
     candidates.jsonl  candidate batches surfaced by neighbors, sample --purpose and resolve
     screening.jsonl   screening decisions recorded by psb screen (the latest per PMID counts)
 
-None of these files is part of ``validation.input_snapshot``: they never affect evaluation,
-critic binding or delivery verification.
+Only the frame draws and their screening decisions feed the frame estimate in
+``validation.input_snapshot``. Emitting a progress message never changes the evidence.
 """
 
 from __future__ import annotations
@@ -185,7 +185,8 @@ def _tier_lines(evaluation: dict) -> list[str]:
         lines.append(f"- Forward citations of independent records: {_n(cited.get('retrieved'))}/{_n(cited.get('in_pubmed'))} "
                      "retrieved (reported on their own; not part of the recall bound)")
     frame = evaluation.get("known_from_frame_sample") or {}
-    if frame.get("unscreened") or frame.get("missing_from_sets") or frame.get("used_for_development"):
+    if (frame.get("incomplete_batches") or frame.get("unscreened") or frame.get("missing_from_sets")
+            or frame.get("used_for_development")):
         lines.append(f"- Frame sample · recall not estimated · {frame['reading']}")
     elif frame.get("screened_in"):
         text = (f"- Frame sample: {_n(frame.get('retrieved'))}/{_n(frame.get('in_pubmed'))} screened-in records retrieved")
@@ -269,7 +270,8 @@ def _append(path: Path, entry: dict) -> None:
     line = (json.dumps(entry, ensure_ascii=False) + "\n").encode("utf-8")
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
     try:
-        os.write(fd, line)
+        if os.write(fd, line) != len(line):
+            raise WorkspaceError(f"incomplete write to {path.name}")
     finally:
         os.close(fd)
 
@@ -284,7 +286,8 @@ def batches(ws: Workspace) -> list[dict]:
 
 def record_batch(ws: Workspace, via: str, label: str, pmids: list[str], *, total: int,
                  origin: list[str] | None = None, query: str | None = None,
-                 origins: dict[str, list[str]] | None = None, truncated: list[dict] | None = None) -> dict:
+                 origins: dict[str, list[str]] | None = None, truncated: list[dict] | None = None,
+                 sample: dict | None = None) -> dict:
     """Append a candidate batch. ``origins`` maps each PMID to the known records it was linked
     from, so a record can be traced to the review whose reference list held it."""
     entry = {"batch": f"C{len(batches(ws)) + 1}", "via": via, "label": label, "from": list(origin or []),
@@ -294,6 +297,8 @@ def record_batch(ws: Workspace, via: str, label: str, pmids: list[str], *, total
         entry["origins"] = {str(p): sorted(set(map(str, o))) for p, o in origins.items() if str(p) in shown}
     if truncated:
         entry["truncated"] = truncated
+    if sample is not None:
+        entry["sample"] = sample
     _append(ws.root / "candidates.jsonl", entry)
     return entry
 
@@ -312,6 +317,48 @@ def decisions(ws: Workspace) -> dict[str, dict]:
         if row.get("decision") in DECISIONS and str(row.get("pmid", "")).isdigit():
             latest[str(row["pmid"])] = row
     return latest
+
+
+def frame_inputs(ws: Workspace) -> dict:
+    """A retry can resolve a shortfall, but must never drop an earlier complete draw."""
+    complete, pending = {}, {}
+    for batch in batches(ws):
+        if batch.get("via") != "openalex:frame":
+            continue
+        query = batch.get("query") or ""
+        pmids = batch["pmids"]
+        sample = batch.get("sample")
+        if sample is None:
+            # Legacy batches kept the request in the query text, but no date exclusions.
+            match = re.search(r"\(sample (\d+), seed -?\d+\)$", query)
+            requested = int(match[1]) if match else batch["total"]
+            expected = min(requested, batch["total"])
+            sample = {"requested": requested, "expected": expected, "eligible": len(pmids),
+                      "complete": len(set(pmids)) == expected}
+        key = query if query.startswith("OpenAlex frame:") else batch["batch"]
+        draw = {"batch": batch["batch"], "query": query, "pmids": pmids, "sample": sample}
+        if sample["complete"] and len(set(pmids)) == sample["eligible"]:
+            pending.pop(key, None)
+            complete.setdefault((key, tuple(pmids)), draw)
+        else:
+            pending[key] = draw
+    draws = [*complete.values(), *pending.values()]
+    if not draws:
+        return {}
+    pmids = {p for draw in draws for p in draw["pmids"]}
+    return {"draws": draws,
+            "screened": {p: row["decision"] for p, row in decisions(ws).items() if p in pmids}}
+
+
+def frame_counts(draw: dict) -> str:
+    """Explain a small population separately from missing pages and date exclusions."""
+    text = f"Requested {draw['requested']}, expected {draw['expected']}"
+    if "received" in draw:
+        text += (f", received {draw['received']} ({draw['unique_works']} distinct works, "
+                 f"{draw['unique_pmids']} distinct PMIDs)")
+    if draw.get("outside_window"):
+        text += f", excluded {len(draw['outside_window'])} outside the PubMed window"
+    return text + f". {draw['eligible']} eligible for screening."
 
 
 def attribution(ws: Workspace) -> dict[str, dict]:
@@ -429,6 +476,13 @@ def _search_event(purpose: str):
     def renderer(ws, data):
         lines = [f"{PURPOSES[purpose]}: {_n(data.get('count'))} records for {code(clean(data.get('query'), 200))}"]
         shown = data.get("shown")
+        if draw := data.get("sample"):
+            lines.append("- " + frame_counts(draw))
+        if data.get("warning"):
+            lines.append("- " + data["warning"])
+            if purpose == "frame":
+                lines.append("- Frame recall withheld. Repeat the same sample with psb --no-cache sample before screening.")
+                return PURPOSES[purpose], lines
         if shown is None:
             lines.append("- Count only; no records shown")
         elif purpose == "noise-check":
@@ -459,6 +513,8 @@ def _neighbors(ws, data):
              + (f" in {SOURCE_NAMES.get(index, index)}" if index != "pubmed" else "")]
     for link in links:
         lines.append(f"- {LINK_DETAIL.get(link, link).capitalize()}: {_n((data.get('per_link') or {}).get(link, 0))}")
+    if data.get("warning"):
+        lines.append("- " + data["warning"])
     if capped := data.get("truncated"):
         lines.append("- Before deduplication and exclusions, --max-per-seed kept "
                      f"{sum(c['kept'] for c in capped):,} of {sum(c['available'] for c in capped):,} links "

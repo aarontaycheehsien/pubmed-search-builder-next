@@ -184,7 +184,15 @@ class FakeOpenAlex(OpenAlex):
             import random as _random
             rows = _random.Random(int(params.get("seed", 0))).sample(rows, min(len(rows), int(params["sample"])))
         per = int(params.get("per-page", 25))
-        return {"meta": {"count": len(rows), "next_cursor": None}, "results": rows[:per]}
+        if params.get("sort") == "cited_by_count:desc":
+            rows.sort(key=lambda w: -w["cited_by_count"])
+        cursor = params.get("cursor")
+        if cursor:
+            start = 0 if cursor == "*" else int(cursor)
+        else:
+            start = (int(params.get("page", 1)) - 1) * per
+        following = str(start + per) if cursor and start + per < len(rows) else None
+        return {"meta": {"count": len(rows), "next_cursor": following}, "results": rows[start:start + per]}
 
 
 def record(pmid: str, title: str, abstract: str = "", mesh: list[str] | None = None, keywords: list[str] | None = None) -> dict:

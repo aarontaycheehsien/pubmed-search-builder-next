@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import json
 from . import syntax
+from .progress import frame_inputs
 
 POLICY_VERSION = "1"
 BLOCKING_CODES = {"field_not_found", "truncation_dropped", "all_fields_fallback", "unknown_tag"}
@@ -64,6 +65,8 @@ def input_snapshot(ws) -> dict:
     snapshot = {"strategy": ws.strategy().to_dict(), "protocol": ws.protocol(), "sets": ws.sets(),
                 "as_of": ws.pubmed.as_of, "policy_version": POLICY_VERSION}
     snapshot.update(ws.mining_snapshot(snapshot["sets"]))
+    if frame := frame_inputs(ws):
+        snapshot["frame"] = frame
     return snapshot
 
 

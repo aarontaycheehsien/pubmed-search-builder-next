@@ -26,8 +26,10 @@ LIST_FIELDS = ("id,ids,doi,display_name,publication_year,publication_date,type,p
                "referenced_works_count,cited_by_count")
 ORIGIN_FIELDS = LIST_FIELDS + ",referenced_works"
 ID_CHUNK = 50      # values per OR filter (OpenAlex allows up to 100)
-PER_PAGE = 100     # OpenAlex maximum
-MAX_PAGES = 25
+PER_PAGE = 100     # Supported OpenAlex maximum
+MAX_PAGES = 25     # Local request budget per search, sample or citation list
+BASIC_PAGING_MAX = 10_000
+MAX_WORKS = min(BASIC_PAGING_MAX, MAX_PAGES * PER_PAGE)
 _WORK = re.compile(r"W[1-9]\d*", re.I)
 _PMCID = re.compile(r"(?:pmcid:\s*)?(PMC[1-9]\d*)", re.I)
 _DOI = re.compile(r"10\.\d{4,9}/\S+", re.I)
@@ -36,6 +38,11 @@ _BUDGET = re.compile(r"budget|credits|daily|insufficient", re.I)
 
 class OpenAlexError(RuntimeError):
     pass
+
+
+def check_count(n: int, maximum: int = MAX_WORKS, label: str = "requested count") -> None:
+    if type(n) is not int or not 1 <= n <= maximum:
+        raise OpenAlexError(f"{label} must be between 1 and {maximum}, got {n}")
 
 
 def normalise_id(raw: str) -> str:
@@ -105,8 +112,15 @@ class OpenAlex:
         endpoint = "openalex" + path
         cached = self.cache.get(endpoint, params)
         if cached is not None:
-            self.log({"type": "openalex", "path": path, "params": params, "cache": True})
-            return json.loads(cached.decode("utf-8"))
+            try:
+                data = json.loads(cached.decode("utf-8"))
+                if not isinstance(data, dict):
+                    raise ValueError
+            except ValueError:
+                self.cache.discard(endpoint, params)
+            else:
+                self.log({"type": "openalex", "path": path, "params": params, "cache": True})
+                return data
         headers = {"Accept": "application/json", "User-Agent": "pubmed-search-builder/2.0"}
         if self.api_key:
             headers["Authorization"] = "Bearer " + self.api_key
@@ -114,14 +128,14 @@ class OpenAlex:
             body = self.transport.request(BASE_URL + urllib.parse.quote(path, safe="/:"), params, headers=headers,
                                           policy=Policy(per_second=self.per_second))
         except TransportError as exc:
-            message = str(exc)
+            message = str(exc).replace(self.api_key, "***") if self.api_key else str(exc)
             if message.startswith("HTTP 404"):
                 self.log({"type": "openalex", "path": path, "params": params, "cache": False, "status": 404})
                 return None
             if message.startswith("HTTP 429") and _BUDGET.search(message):
                 raise OpenAlexError("OpenAlex refused the request: the API budget is used up. Set OPENALEX_API_KEY, "
-                                    "add credit, or wait for the daily reset. " + message) from exc
-            raise OpenAlexError(f"OpenAlex request failed: {message}") from exc
+                                    "add credit, or wait for the daily reset. " + message) from None
+            raise OpenAlexError(f"OpenAlex request failed: {message}") from None
         self.requests += 1
         try:
             data = json.loads(body.decode("utf-8"))
@@ -133,14 +147,20 @@ class OpenAlex:
         self.log({"type": "openalex", "path": path, "params": params, "cache": False})
         return data
 
-    def _list(self, params: dict[str, str]) -> tuple[list[dict], int]:
+    def _page(self, params: dict[str, str]) -> tuple[list[dict], int, str | None]:
         data = self.request("/works", params)
         if data is None:
             raise OpenAlexError("OpenAlex /works answered 404")
         meta, rows = data.get("meta") or {}, data.get("results")
-        if not isinstance(rows, list) or not isinstance(meta.get("count"), int):
+        if (not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows)
+                or not isinstance(meta, dict) or type(meta.get("count")) is not int or meta["count"] < 0):
+            self.cache.discard("openalex/works", params)
             raise OpenAlexError("malformed OpenAlex list response: meta.count and results are required")
-        return rows, meta["count"]
+        return rows, meta["count"], meta.get("next_cursor")
+
+    def _list(self, params: dict[str, str]) -> tuple[list[dict], int]:
+        rows, total, _ = self._page(params)
+        return rows, total
 
     # -- works -------------------------------------------------------------------------------
 
@@ -175,37 +195,67 @@ class OpenAlex:
         filters = [f"cites:{normalise_id(identifier)}"]
         if until:
             filters.append(f"to_publication_date:{until}")
-        rows: list[dict] = []
-        cursor, total = "*", 0
-        for _ in range(MAX_PAGES):
-            params = {"filter": ",".join(filters), "per-page": str(min(PER_PAGE, max(1, limit))), "cursor": cursor,
-                      "sort": "cited_by_count:desc", "select": LIST_FIELDS}
-            data = self.request("/works", params) or {}
-            page, meta = data.get("results"), data.get("meta") or {}
-            if not isinstance(page, list) or not isinstance(meta.get("count"), int):
-                raise OpenAlexError("malformed OpenAlex citing-works response")
-            total = meta["count"]
-            rows += page
-            cursor = meta.get("next_cursor")
-            if not page or not cursor or len(rows) >= limit:
-                break
-        return rows[:limit], total
+        params = {"filter": ",".join(filters), "sort": "cited_by_count:desc"}
+        if self.api_key:  # Following next_cursor requires a key. Basic paging works anonymously.
+            params["cursor"] = "*"
+        return self._take_pages(params, limit)
 
-    def _take_pages(self, params: dict[str, str], n: int) -> tuple[list[dict], int]:
-        page_size = min(PER_PAGE, max(1, n))
+    def _take_pages(self, params: dict[str, str], n: int, *, stats: dict | None = None) -> tuple[list[dict], int]:
+        """Keep the offset size fixed. A seeded draw must never be topped up from outside the draw."""
+        check_count(n)
+        page_size = min(PER_PAGE, n)
         params = {**params, "per-page": str(page_size), "select": LIST_FIELDS}
-        rows, total = self._list(params)
-        page = rows
-        number = 1
-        while len(rows) < min(n, total) and len(page) == page_size:
-            number += 1
-            page, _ = self._list({**params, "page": str(number)})
-            rows = rows + page
-        return rows[:n], total
+        unique: dict[str, dict] = {}
+        requests = []
+        received = 0
+        errors = []
+        current = params
+        for number in range(1, MAX_PAGES + 1):
+            requests.append(current)
+            if "cursor" in params:
+                page, count, cursor = self._page(current)
+            else:
+                page, count = self._list(current)
+            if number == 1:
+                total = count
+                expected = min(n, total)
+            elif count != total and "sample" in params:
+                errors.append("OpenAlex changed the sample count between pages")
+            received += len(page)
+            before = len(unique)
+            try:
+                for work in page:
+                    unique.setdefault(work_id(work), work)
+            except OpenAlexError:
+                self.cache.discard("openalex/works", current)
+                raise
+            if (len(unique) >= expected or len(page) != page_size or received >= total
+                    or len(unique) == before or ("sample" in params and received >= n)):
+                break
+            if "cursor" in params:
+                if not cursor or cursor == current["cursor"]:
+                    break
+                current = {**params, "cursor": cursor}
+            else:
+                current = {**params, "page": str(number + 1)}
+
+        if len(unique) < expected:
+            errors.append(f"received {len(unique)} distinct works out of {expected} expected")
+        if "sample" in params and received != len(unique):
+            errors.append(f"{received - len(unique)} repeated work IDs")
+        if "sample" in params and received > expected:
+            errors.append("OpenAlex returned more works than the sample size")
+        if errors:
+            # A retry must be able to replace an incomplete or inconsistent page sequence.
+            for request in requests:
+                self.cache.discard("openalex/works", request)
+        if stats is not None:
+            stats.update(requested=n, expected=expected, received=received, unique_works=len(unique), errors=errors)
+        return list(unique.values())[:n], total
 
     def search(self, text: str, *, filters: list[str], n: int) -> tuple[list[dict], int]:
         return self._take_pages({"search": text, "filter": ",".join(filters)}, n)
 
-    def sample(self, *, filters: list[str], n: int, seed: int) -> tuple[list[dict], int]:
+    def sample(self, *, filters: list[str], n: int, seed: int, stats: dict | None = None) -> tuple[list[dict], int]:
         """A seeded random sample of works matching ``filters`` (OpenAlex's own sampler)."""
-        return self._take_pages({"filter": ",".join(filters), "sample": str(n), "seed": str(seed)}, n)
+        return self._take_pages({"filter": ",".join(filters), "sample": str(n), "seed": str(seed)}, n, stats=stats)
