@@ -111,14 +111,16 @@ build these sets before drafting (skip at `quick` depth when there are no seeds)
     concepts: `psb eval` warns when one review supplies most independent records.
   - precise pilot searches, with `psb sample --purpose pilot`.
   - `psb neighbors`.
-  - At `thorough` depth, `psb known profile` shows OpenAlex topics and decades of the result
-    with no known record, and a frame sample (`psb sample --source openalex --purpose frame
-    --topic T...`) gives recall within a topic frame: screen every sampled record and add every
-    include to a `validation` set before looking at retrieval.
+  - At `thorough` depth, draw a frame sample with `psb sample --source openalex --purpose frame
+    --topic T...`. If the draw is incomplete, repeat it with `psb --no-cache sample` using the
+    same topic, size, seed and date window. Withhold frame recall until the draw is complete.
+    Screen every sampled record and add every include to a `validation` set
+    before looking at retrieval.
 
   Screen candidates against the eligibility criteria before they enter a set. Record every
   decision with `psb screen --include ... --exclude ... --uncertain ...`.
 - With 10 or more development records, hold some out: `psb set split seeds --fraction 0.3`.
+  Split before mining and use a fresh `--into` name if `validation` already exists.
 
 Seeds and screened records may change vocabulary and even which concepts are AND-ed. They may
 never change eligibility. If a record looks relevant but falls outside the scope, ask the user.
@@ -142,19 +144,30 @@ Draft each `optional` concept the same way, under `optional` in `strategy.json` 
 a block). Give it the broad descriptive layer a fragile concept needs. An optional block is
 never part of the query.
 
+If you use `combine`, reference every searched block by its ID. Write each required limit
+in `strategy.json` under `limits` as an object with a `clause` and a `rationale`.
+
 ### 5. Test and revise
 
 Run `psb eval --note "<what changed and why>"` after every meaningful change. It reports lint
 and translation problems, a count for every line, recall per set, which blocks miss which
 records, leave-one-block-out ablation, and what changed since the previous version.
 
+- At `thorough` depth, once you have a draft and known records, run `psb known profile`.
+  Use gaps in OpenAlex topics and decades to find additional candidates. Screen them as
+  in step 3 and run `psb eval` again if you change the known sets.
 - Read `known_without_keyword_search` before you believe a recall figure. Records your own
   searches found use your own words; only user seeds and a review's reference list can show
   what the strategy misses, and only those held out of the build give a lower bound on recall.
   When there are none, say that recall is not estimated.
-- For every missed known record, run `psb terms miss`, then fix the failing block or record
-  why the record is out of reach. Never explain a miss away without looking. Its `diagnosis`
-  names the likeliest cause for each failing block:
+- Diagnose development misses first with `psb terms miss --set seeds` or another development
+  set. Run `psb terms miss` to investigate all remaining misses after measuring the holdouts.
+  Studying even one validation or benchmark miss moves the **whole affected set** into
+  development, even if the query stays unchanged. The workspace preserves its earlier result.
+  Run `psb eval` again after diagnosis. Report subsequent full-set results as development
+  recall. Use a separate, fresh holdout for a new independent assessment.
+- Fix the failing block or record why the record is out of reach. Use the likely cause
+  in each block's `diagnosis` to decide what to test.
   - `phrase_gap`: the record separates, reorders or shortens a phrase the block has. Test the
     suggested proximity or shorter phrase.
   - `embedded_stem`: the block's word occurs only inside a longer word (`virus*` does not find
@@ -175,12 +188,11 @@ records, leave-one-block-out ablation, and what changed since the previous versi
   reconsider its role in `protocol.json`.
 - `optional_blocks` shows, for each optional block, the count if it were AND-ed, the known
   records that would be lost, and a 95% bound on the share lost. The bound rests only on known
-  records that no keyword search led to; records from pilot searches cannot show what a block
-  loses. Decide with the rule in `references/scope.md`. To AND it, move it to `blocks` and set
+  records found without a keyword search, excluding exposed holdouts. Decide with the rule
+  in `references/scope.md`. To AND it, move it to `blocks` and set
   its role to `search`; otherwise leave it under `optional`, so the audit shows it was tested.
 - A one-block search is a result to measure, not a default. Before you settle on one, test the
   most reliably named unsearched concept as an optional block.
-- Recovering a held-out validation miss makes that set part of development. Say so.
 
 A phrase-index warning is a mandatory review, not proof of zero hits. Read the phrase decision
 tree in `references/validation.md`. Inspect the individual clause's translation; test a justified

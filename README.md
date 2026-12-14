@@ -121,10 +121,14 @@ Classify each known relevant record by source and role, then apply the correspon
 | **`benchmark`** | Eligible studies from a suitable prior review kept separate from development | No | Yes | External relative-recall benchmark |
 
 1. **Classify each record.** Label user-supplied known relevant papers as `seed` and eligible papers discovered during search development as `relevant`. Treat both types as development records. They may inform terminology, strategy refinement, and retrieval testing, but performance on them is development evidence rather than independent validation.
-2. **Create a validation holdout.** When roughly 10 or more development records are available, select some `seed` or `relevant` records for a holdout and reclassify them as `validation`. Remove these records from term mining. They remain available as a more independent retrieval check during evaluation. If inspecting a validation record prompts a strategy change, reclassify it as `relevant` or otherwise treat it as development evidence; it no longer qualifies as independent validation.
-3. **Set aside benchmark records.** Classify eligible studies from a suitable prior review as `benchmark` only if they remain separate from strategy development. Do not use them for term mining or strategy revision before retrieval testing. If a benchmark record is inspected for vocabulary or strategy revision, reclassify it as a development record and no longer treat it as protected benchmark evidence.
+2. **Create a validation holdout.** When roughly 10 or more development records are available, use `psb set split` to hold some out before term mining.
+3. **Set aside benchmark records.** Classify eligible studies from a suitable prior review as `benchmark` when they remain separate from strategy development.
 4. **Test retrieval against each set.** Test candidate and final strategies against the development, validation, and benchmark sets. Keep the results separate so that development performance is not conflated with more independent or external testing.
 5. **Report recall by set.** Report recall separately for the development, validation, and benchmark sets. Retrieving 6/6 development records demonstrates capture of records used to build the strategy; it does not provide independent evidence of 100% recall.
+
+Studying a held-out miss with `psb terms miss` or mining a holdout with `--allow-held-out` makes the whole affected set development evidence. The audit preserves the earlier measurement when available. Run `psb eval` again after diagnosis. A new independent assessment requires a separate set of fresh records. See [holding records out](references/known-records.md#holding-records-out).
+
+**Upgrading an existing workspace?** Run `psb status` before relying on an earlier delivery. Corrected grouping of Boolean limits can change the numbered lines or the query itself. See [how to refresh a stale delivery](references/validation.md#checking-an-existing-workspace-after-upgrading).
 
 ## What you get
 
@@ -241,7 +245,7 @@ python scripts/psb.py --workspace runs/demo report
 | `count`, `sample`, `fetch` | Run queries and inspect PubMed records and translations. |
 | `neighbors`, `resolve` | Find related records and resolve DOIs/PMCIDs to PMIDs. `--source openalex` follows reference lists and citing works in OpenAlex, mapped back to PMIDs. |
 | `sample --source openalex` | Find prior reviews in OpenAlex, including reviews outside PubMed (`--purpose prior-reviews`), or draw a seeded random frame sample of an OpenAlex topic (`--purpose frame --topic T...`). |
-| `known profile` | Compare the OpenAlex topics and decades of the known set with a sample of the current result, to show where known records are thin. |
+| `known profile` | After drafting the strategy, compare known records with a sample of results by OpenAlex topic and decade. |
 | `mesh lookup`, `mesh show` | Inspect MeSH descriptors, entry terms, narrower headings, and counts. |
 | `set add/remove/split/list` | Manage known-record sets. |
 | `lint` | Run offline syntax and design checks. |
@@ -251,12 +255,18 @@ python scripts/psb.py --workspace runs/demo report
 | `report` | Perform final live validation and generate the protected query and audit. |
 | `screen` | Record screening decisions (include, exclude, uncertain) on candidate records. |
 | `progress` | Render the standard progress message for a workflow step, or list every message sent. |
+| `log`, `cache`, `doctor` | Inspect provenance, cache, and configuration. |
 
 Progress messages are fixed templates over workspace state. Commands that search for candidates,
 screen, change sets, evaluate, run the critic or report attach one as `progress`. The agent relays
 `progress.text` to the user verbatim. These messages and their logs never affect the evaluation,
-critic or delivery hashes.
-| `log`, `cache`, `doctor` | Inspect provenance, cache, and configuration. |
+critic or delivery hashes. The separate `mining.jsonl` file records PMIDs used for term
+mining and is part of the evaluation inputs. Preserve it with the workspace.
+
+Split development records before mining terms. `set split` requires a new destination.
+For PubMed reference lists, check `truncated` in the `neighbors` output before interpreting
+the candidate count. See [known records](references/known-records.md) for the two limits
+and how to keep validation records independent.
 
 ## Tests
 
@@ -269,7 +279,7 @@ Offline tests use a fake PubMed corpus to test Boolean evaluation and workflow g
 An opt-in live smoke test is also available:
 
 ```bash
-PSB_LIVE_TESTS=1 python -m pytest tests/test_guardrails.py -q
+PSB_LIVE_TESTS=1 python -m pytest tests/test_guardrails.py::test_live_authority_and_translation -q
 ```
 
 Delivery policy and phrase-warning handling are documented in [`references/validation.md`](references/validation.md).

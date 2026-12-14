@@ -105,3 +105,21 @@ def test_optional_block_evidence_reaches_the_critic_and_the_audit(make_ws):
     assert "### Optional blocks (measured, not searched)" in audit
     assert "| Children (child) | 3 | 2 | 1 / 2 | 1 / 2 | 97.5% |" in audit
     assert "child" not in (ws.root / "final-query.txt").read_text(encoding="utf-8")
+
+
+def test_receipt_detects_changes_in_query_and_numbered_line_rendering(make_ws, monkeypatch):
+    ws = evaluated(make_ws)
+    round_file(ws, 1, [])
+    assert deliver.report(ws)["ok"] and deliver.verify_delivery(ws)["ok"]
+    with monkeypatch.context() as patch:
+        patch.setattr(deliver, "full_query", lambda strategy: "different[tiab]")
+        assert "query rendering changed" in deliver.verify_delivery(ws)["error"]
+    original = deliver.numbered_lines
+
+    def changed(strategy):
+        lines = original(strategy)
+        lines[-1]["text"] = "changed grouping"
+        return lines
+
+    monkeypatch.setattr(deliver, "numbered_lines", changed)
+    assert "numbered search lines changed" in deliver.verify_delivery(ws)["error"]

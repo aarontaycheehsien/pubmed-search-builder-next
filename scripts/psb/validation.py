@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import json
 from . import syntax
+from .progress import frame_inputs
 
 POLICY_VERSION = "1"
 BLOCKING_CODES = {"field_not_found", "truncation_dropped", "all_fields_fallback", "unknown_tag"}
@@ -61,8 +62,12 @@ def summarize(issues: list[dict], *, complete: bool) -> dict:
 
 
 def input_snapshot(ws) -> dict:
-    return {"strategy": ws.strategy().to_dict(), "protocol": ws.protocol(), "sets": ws.sets(),
-            "as_of": ws.pubmed.as_of, "policy_version": POLICY_VERSION}
+    snapshot = {"strategy": ws.strategy().to_dict(), "protocol": ws.protocol(), "sets": ws.sets(),
+                "as_of": ws.pubmed.as_of, "policy_version": POLICY_VERSION}
+    snapshot.update(ws.mining_snapshot(snapshot["sets"]))
+    if frame := frame_inputs(ws):
+        snapshot["frame"] = frame
+    return snapshot
 
 
 # Protocol fields that record the conversation, not what is searched. Editing them after a review

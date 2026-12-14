@@ -4,6 +4,7 @@
     strategy.json    the current strategy (see strategy.py)
     sets/<name>.json PMID sets with a role
     records.jsonl    fetched PubMed records, one per line, keyed by PMID
+    mining.jsonl     PMIDs studied for vocabulary and the holdouts they exposed
     history/         each evaluated strategy version with its evaluation
     critic/          critic packets and rounds
     log.jsonl        every command and NCBI request, appended automatically
@@ -15,9 +16,11 @@ Everything else (reports, audits) is derived from these files and never read bac
 from __future__ import annotations
 
 import datetime as dt
+import errno
 import hashlib
 import json
 import os
+import tempfile
 import time
 import uuid
 from pathlib import Path
@@ -63,6 +66,16 @@ def sha256_text(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
+def measured(evaluation: dict) -> bool:
+    """A count can arrive before an outage interrupts known-record checks."""
+    if evaluation.get("count") is None or "sets" not in evaluation:
+        return False
+    if evaluation["sets"] and not {"known_in_pubmed", "retrieved_known"} <= evaluation.keys():
+        return False
+    return not any(b["code"] in {"validation_unavailable", "inputs_changed"}
+                   for b in evaluation.get("validation", {}).get("blockers", []))
+
+
 def read_json(path: Path) -> object:
     try:
         return json.loads(path.read_text(encoding="utf-8-sig"))
@@ -106,6 +119,69 @@ def normalize_pmids(values) -> list[str]:
     return pmids
 
 
+def exposed_pmids(inputs: dict) -> set[str]:
+    """A miss is selected by outcome. Removing just that PMID would favour the hits."""
+    exposed = set(inputs.get("mined_pmids", []))
+    for cohort in inputs.get("exposed_cohorts", {}).values():
+        exposed.update(cohort["pmids"])
+    return exposed
+
+
+def _mining_entry(line: bytes) -> tuple[set[str], dict]:
+    """Validate a whole event, including any membership or baseline saved with it."""
+    def checked(ids):
+        if not isinstance(ids, list) or not ids or not all(
+            isinstance(p, str) and p.isascii() and p.isdigit() and int(p) > 0 and not p.startswith("0") for p in ids
+        ):
+            raise ValueError
+        return set(ids)
+
+    entry = json.loads(line)
+    ids = checked(entry["pmids"])
+    cohorts = entry.get("cohorts", {})  # Older entries contain only PMIDs.
+    if not isinstance(cohorts, dict):
+        raise ValueError
+    for cohort in cohorts.values():
+        if ids.isdisjoint(checked(cohort["pmids"])):
+            raise ValueError
+        if "baseline" in cohort:
+            base = cohort["baseline"]
+            hits, total = base["retrieved"], base["in_pubmed"]
+            if not (isinstance(base["version"], int) and isinstance(hits, int) and isinstance(total, int)
+                    and 0 <= hits <= total <= len(cohort["pmids"])
+                    and base["recall_percent"] == (round(100 * hits / total, 1) if total else None)):
+                raise ValueError
+    return ids, cohorts
+
+
+def _publish_split(dev: Path, original: Path, validation: Path, target: Path) -> None:
+    """Never overwrite a concurrent split or remove a destination another writer replaced."""
+    created = None
+    try:
+        try:
+            staged = validation.stat()
+            os.link(validation, target)
+            created = staged
+        except OSError as exc:
+            unsupported = {"EPERM", "ENOSYS", "ENOTSUP", "EOPNOTSUPP", "EXDEV"}
+            # Windows also reports ERROR_INVALID_FUNCTION or ERROR_NOT_SUPPORTED on FAT.
+            if errno.errorcode.get(exc.errno) not in unsupported and getattr(exc, "winerror", None) not in {1, 50}:
+                raise
+            # Some volumes cannot hard-link. Close the exclusive copy before touching the source.
+            with target.open("xb") as handle:
+                created = os.fstat(handle.fileno())
+                handle.write(validation.read_bytes())
+        dev.replace(original)
+    except OSError:
+        if created is not None:
+            try:
+                if os.path.samestat(created, target.lstat()):
+                    target.unlink()
+            except FileNotFoundError:
+                pass
+        raise
+
+
 class Workspace:
     def __init__(self, root: Path, *, use_cache: bool = True) -> None:
         self.root = root
@@ -146,15 +222,19 @@ class Workspace:
         return Strategy.from_dict(read_json(self.root / "strategy.json"))
 
     def log(self, entry: dict) -> None:
+        self._append("log.jsonl", entry)
+
+    def _append(self, filename: str, entry: dict) -> None:
         # A buffered text-mode append can split into more than one underlying write, so two
         # `psb` processes running at once (the agent backgrounding commands, or a second
         # terminal) can interleave and corrupt a line. A single os.write of the encoded bytes to
         # an O_APPEND descriptor is one kernel call, which the OS does not interleave with
         # another process's own single call to the same file.
         line = (json.dumps({"ts": now(), **entry}, ensure_ascii=False) + "\n").encode("utf-8")
-        fd = os.open(self.root / "log.jsonl", os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
+        fd = os.open(self.root / filename, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
         try:
-            os.write(fd, line)
+            if os.write(fd, line) != len(line):
+                raise WorkspaceError(f"incomplete write to {filename}")
         finally:
             os.close(fd)
 
@@ -234,11 +314,104 @@ class Workspace:
         self.log({"type": "set", "name": name, "role": role, "size": len(pmids)})
         return {"name": name, **data, "overlap_with_other_roles": {k: v for k, v in overlap.items() if v}}
 
-    def mining_pmids(self) -> list[str]:
-        """Known relevant records that term mining may use (never validation or benchmark)."""
-        held_out = {p for d in self.sets().values() if d.get("role") not in MINING_ROLES for p in d.get("pmids", [])}
-        pmids = [p for d in self.sets().values() if d.get("role") in MINING_ROLES for p in d.get("pmids", [])]
-        return sorted({p for p in pmids if p not in held_out}, key=int)
+    def split_set(self, name: str, into: str, held: list[str], *, source: str) -> None:
+        """Publish the holdout before removing anything from the development set."""
+        original, target = self.set_path(name), self.set_path(into)
+        data = self.get_set(name)
+        if data["role"] not in MINING_ROLES:
+            raise WorkspaceError("split a seed or relevant set only")
+        if target.exists():
+            raise WorkspaceError(f"set {into!r} already exists; choose a new name with --into")
+        selected = set(held)
+        remaining = [p for p in data["pmids"] if p not in selected]
+        if not selected or not remaining or not selected.issubset(data["pmids"]):
+            raise WorkspaceError("split requires nonempty development and validation subsets")
+        stamp = now()
+        with tempfile.TemporaryDirectory(dir=original.parent) as staging:
+            dev, validation = Path(staging) / "dev.json", Path(staging) / "validation.json"
+            write_json(dev, {**data, "pmids": remaining, "updated": stamp})
+            write_json(validation, {"role": "validation", "pmids": held, "source": source, "note": "", "updated": stamp})
+            _publish_split(dev, original, validation, target)
+        self.log({"type": "set", "name": name, "role": data["role"], "size": len(remaining)})
+        self.log({"type": "set", "name": into, "role": "validation", "size": len(held)})
+
+    def mining_pmids(self, names: list[str] | None = None, *, allow_held_out: bool = False) -> list[str]:
+        """A named development set must respect holdouts in every other set too."""
+        sets = self.sets()
+        for name in names or []:
+            if name not in sets:
+                raise WorkspaceError(f"no set named {name!r}")
+        held = {p for d in sets.values() if d.get("role") not in MINING_ROLES for p in d["pmids"]}
+        chosen = set()
+        for name, data in sets.items():
+            if names and name not in names:
+                continue
+            if data["role"] in MINING_ROLES:
+                chosen.update(set(data["pmids"]) - held)
+            elif names and allow_held_out:
+                chosen.update(data["pmids"])
+        return sorted(chosen, key=int)
+
+    def record_mining(self, pmids: list[str], *, via: str = "terms rank", evaluation: dict | None = None) -> list[str]:
+        """Record actual disclosures and freeze each affected holdout before returning vocabulary."""
+        if not pmids:
+            return []
+        sets = self.sets()
+        evidence = self.mining_snapshot(sets)
+        shown = set(pmids)
+        affected = {n: d for n, d in sets.items() if d["role"] not in MINING_ROLES and shown.intersection(d["pmids"])}
+        if affected and evaluation is None:
+            evaluation = self.last_evaluation(measured_only=True)
+        cohorts = {}
+        for name, data in affected.items():
+            cohort = {"pmids": data["pmids"]}
+            # Never substitute a post-exposure measurement for a missing baseline.
+            if (name not in evidence.get("exposed_cohorts", {}) and evaluation and measured(evaluation)
+                    and evaluation.get("inputs", {}).get("sets", {}).get(name) == data and name in evaluation["sets"]):
+                row = evaluation["sets"][name]
+                cohort["baseline"] = {"version": evaluation["version"], "run_date": evaluation["run_date"],
+                                      "input_sha256": evaluation["input_sha256"], "retrieved": row["retrieved"],
+                                      "in_pubmed": row["in_pubmed"], "recall_percent": row["recall_percent"]}
+            cohorts[name] = cohort
+        self._append("mining.jsonl", {"via": via, "pmids": pmids, "cohorts": cohorts})
+        return sorted(affected)
+
+    def mined_pmids(self) -> set[str]:
+        return set(self.mining_snapshot({}).get("mined_pmids", []))
+
+    def mining_snapshot(self, sets: dict) -> dict:
+        """Fail closed on incomplete mining evidence: an omitted PMID could look independent."""
+        path = self.root / "mining.jsonl"
+        try:
+            handle = path.open("rb")
+        except FileNotFoundError:
+            return {}
+        mined, members, baselines = set(), {}, {}
+        with handle:
+            for number, line in enumerate(handle, 1):
+                try:
+                    ids, cohorts = _mining_entry(line)
+                except (KeyError, TypeError, ValueError) as exc:
+                    raise WorkspaceError(f"invalid mining.jsonl entry on line {number}") from exc
+                mined.update(ids)
+                for name, cohort in cohorts.items():
+                    members.setdefault(name, set()).update(cohort["pmids"])
+                    if "baseline" in cohort:
+                        baselines.setdefault(name, cohort["baseline"])
+        if not mined:
+            raise WorkspaceError("mining.jsonl is empty")
+        # Retain original members across removals and renames. This also covers older
+        # PMID-only logs and sets created after their records were mined.
+        exposed = mined.union(*members.values())
+        for name, data in sets.items():
+            if data["role"] not in MINING_ROLES and (name in members or exposed.intersection(data["pmids"])):
+                members.setdefault(name, set()).update(data["pmids"])
+        snapshot = {"mined_pmids": sorted(mined, key=int)}
+        if members:
+            snapshot["exposed_cohorts"] = {name: {"pmids": sorted(group, key=int)} for name, group in members.items()}
+            for name, baseline in baselines.items():
+                snapshot["exposed_cohorts"][name]["baseline"] = baseline
+        return snapshot
 
     # -- records -------------------------------------------------------------------------
 
@@ -269,6 +442,27 @@ class Workspace:
 
     def versions(self) -> list[dict]:
         return [read_json(p) for p in sorted((self.root / "history").glob("v*.json"))]  # type: ignore[misc]
+
+    def measurement_history(self) -> list[dict]:
+        """Use the first measured retry for a version whose original attempt failed."""
+        versions = self.versions()
+        pending = {v["version"]: v for v in versions if not measured(v["evaluation"])}
+        if pending:
+            for attempt in self.attempts():
+                ev = attempt["evaluation"]
+                if ev.get("version") in pending and measured(ev):
+                    pending.pop(ev["version"])["evaluation"] = ev
+                if not pending:
+                    break
+        return versions
+
+    def last_evaluation(self, *, measured_only: bool = False) -> dict | None:
+        """Read newest first, usually only one file even in long builds."""
+        for path in sorted((self.root / "attempts").glob("*.json"), reverse=True):
+            ev = read_json(path)["evaluation"]
+            if not measured_only or measured(ev):
+                return ev
+        return None
 
     def save_version(self, evaluation: dict, note: str) -> dict:
         versions = self.versions()

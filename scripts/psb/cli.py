@@ -14,7 +14,8 @@ from .evaluate import compare, evaluate
 from .ncbi import LINKNAMES, NcbiError, PubMed
 from .openalex import OpenAlexError
 from .strategy import StrategyError, lint, numbered_lines, full_query
-from .workspace import ROLES, Workspace, WorkspaceError, find_root, normalize_pmids, now, read_json, sha256_text
+from .workspace import (ROLES, Workspace, WorkspaceError, exposed_pmids, find_root, measured,
+                        normalize_pmids, now, read_json, sha256_text)
 
 
 class UsageError(RuntimeError):
@@ -84,7 +85,31 @@ def cmd_status(args) -> dict:
         todo.append("strategy.json changed since the last psb eval")
     if not critic:
         todo.append("run a critic round (psb critic packet)")
-    last = versions[-1]["evaluation"] if versions else {}
+    try:
+        last = ws.last_evaluation()
+        if last is None and versions:
+            last = versions[-1]["evaluation"]
+    except (WorkspaceError, OSError) as exc:
+        todo.append(f"cannot read the latest evaluation: {exc}")
+        last = None
+    try:
+        inputs = validation.input_snapshot(ws)
+    except (WorkspaceError, OSError) as exc:
+        inputs = None
+        recovery = ("Restore mining.jsonl from a complete backup before running psb eval. Do not discard mining evidence."
+                    if "mining.jsonl" in str(exc) else "Repair the workspace inputs before running psb eval.")
+        todo.append(f"cannot verify validation inputs ({exc}). {recovery}")
+    summary = None
+    if last is not None:
+        current = inputs is not None and last.get("input_sha256") == validation.digest(inputs)
+        rows = (last.get("sets") or {}) if current else {}
+        summary = {"count": last.get("count"), "measured": measured(last), "current": current,
+                   "recall": {n: s.get("recall_percent") for n, s in rows.items()},
+                   "development_recall": [n for n in rows if n in (inputs or {}).get("exposed_cohorts", {})]}
+        if inputs is not None and not current:
+            todo.append("inputs changed since the last evaluation; run psb eval")
+        elif current and not summary["measured"]:
+            todo.append("the last evaluation was incomplete; run psb eval again")
     delivery = deliver.verify_delivery(ws)
     if not delivery["ok"] and (ws.root / "validation-manifest.json").exists():
         todo.append(f"the delivery is no longer current: {delivery['error']}")
@@ -101,7 +126,7 @@ def cmd_status(args) -> dict:
         **({"optional_blocks": [{"id": b.id, "terms": len(b.terms)} for b in strategy.optional]} if strategy.optional else {}),
         "sets": {name: {"role": d.get("role"), "size": len(d.get("pmids", []))} for name, d in sets.items()},
         "versions": len(versions),
-        "last_eval": {"count": last.get("count"), "recall": {n: s.get("recall_percent") for n, s in (last.get("sets") or {}).items()}} if last else None,
+        "last_eval": summary,
         "critic_rounds": critic,
         "delivery": delivery,
         "stage_summaries_sent": sent,
@@ -194,6 +219,8 @@ def cmd_sample(args) -> dict:
 
 def cmd_neighbors(args) -> dict:
     ws = workspace(args)
+    if args.max_per_seed < 1 or args.limit < 1:
+        raise UsageError("--max-per-seed and --limit must be positive")
     if args.source == "openalex":
         links = [link.strip() for link in args.links.split(",") if link.strip()]
         return discover.neighbors(ws, discover.identifiers(ws, args.pmids, args.set), links=links,
@@ -203,12 +230,17 @@ def cmd_neighbors(args) -> dict:
     known = {p for d in ws.sets().values() for p in d.get("pmids", [])} if args.exclude_known else set()
     scores: dict[str, dict] = {}
     no_refs: list[str] = []
+    truncated = []
+    raw_links = 0
     for link in args.links.split(","):
         link = link.strip()
         if link not in LINKNAMES:
             raise UsageError(f"unknown link {link!r}; use {', '.join(LINKNAMES)}")
         for pmid in pmids:
             linked = ws.pubmed.links(pmid, link)
+            raw_links += len(linked)
+            if len(linked) > args.max_per_seed:
+                truncated.append({"pmid": pmid, "link": link, "available": len(linked), "kept": args.max_per_seed})
             if link == "refs" and not linked:
                 no_refs.append(pmid)
             for row in linked[: args.max_per_seed]:
@@ -223,7 +255,11 @@ def cmd_neighbors(args) -> dict:
     candidates.sort(key=lambda e: (-len(set(e["from"])), -e["best_score"], e["pmid"]))
     rows = [{**e, "links": sorted(e["links"]), "from": sorted(set(e["from"]))} for e in candidates[: args.limit]]
     body = {"ok": True, "seeds": len(pmids), "candidates": len(candidates), "shown": len(rows), "rows": rows,
+            "raw_links": raw_links, "truncated": truncated,
             "note": "Neighbours are candidates, not relevant records: screen them before using them for mining."}
+    if truncated or len(rows) < len(candidates):
+        body["note"] += (" Some links or candidates were omitted. --max-per-seed caps each link type before "
+                         "deduplication and exclusions. --limit caps the final list shown for screening.")
     if no_refs:
         body["no_reference_list"] = no_refs
         body["note"] += (" PubMed holds no reference list for " + ", ".join(no_refs) + ": it has them mostly for records "
@@ -237,10 +273,11 @@ def cmd_neighbors(args) -> dict:
                  "shown": len(rows), "exclude_known": args.exclude_known,
                  "per_link": {link: sum(1 for e in candidates if link in e["links"]) for link in links},
                  "known": sum(1 for p in scores if p in in_sets and p not in pmids)}
-        if rows:
+        if rows or truncated:
+            found["truncated"] = truncated
             found["batch"] = progress.record_batch(ws, "neighbors:" + ",".join(links), progress.neighbors_label(links, pmids, found["sets"]),
                                                    [r["pmid"] for r in rows], total=len(candidates), origin=pmids,
-                                                   origins={r["pmid"]: r["from"] for r in rows})["batch"]
+                                                   origins={r["pmid"]: r["from"] for r in rows}, truncated=truncated)["batch"]
         return found
     return progress.attach(body, ws, "neighbors", data)
 
@@ -304,17 +341,25 @@ def cmd_set(args) -> dict:
                                                  "after": len(body["pmids"]), "removed": [p for p in data["pmids"] if p in drop],
                                                  "overlap": body["overlap_with_other_roles"]})
     # split: move a random fraction of one set into a held-out validation set
+    if not 0 < args.fraction < 1:
+        raise UsageError("--fraction must be greater than 0 and less than 1")
     data = ws.get_set(args.name)
     pmids = list(data["pmids"])
-    rng = random.Random(args.seed)
-    held = sorted(rng.sample(pmids, max(1, round(len(pmids) * args.fraction)))) if pmids else []
-    if len(pmids) - len(held) < 1:
+    size = max(1, round(len(pmids) * args.fraction))
+    if size >= len(pmids):
         raise UsageError("split would leave nothing for development")
-    ws.save_set(args.name, data["role"], [p for p in pmids if p not in held], source=data.get("source", ""), note=data.get("note", ""))
-    out = ws.save_set(args.into, "validation", held, source=f"split from {args.name} (seed {args.seed}, fraction {args.fraction})")
-    body = {"ok": True, "development": len(pmids) - len(held), "validation": len(held), "validation_set": out["name"],
+    evidence = ws.mining_snapshot(ws.sets())
+    if args.into in evidence.get("exposed_cohorts", {}):
+        raise UsageError("this name was used for an exposed holdout. Choose a new name with --into")
+    mined = exposed_pmids(evidence)
+    eligible = [p for p in pmids if p not in mined]
+    if size > len(eligible):
+        raise UsageError("too few unmined records for this split; hold records out before running terms rank")
+    held = sorted(random.Random(args.seed).sample(eligible, size))
+    ws.split_set(args.name, args.into, held, source=f"split from {args.name} (seed {args.seed}, fraction {args.fraction})")
+    body = {"ok": True, "development": len(pmids) - len(held), "validation": len(held), "validation_set": args.into,
             "note": "Do not mine the validation set. Every psb eval shows its recall, so it is consulted repeatedly: report it as semi-independent."}
-    return progress.attach(body, ws, "split", {"name": args.name, "into": out["name"], "development": body["development"],
+    return progress.attach(body, ws, "split", {"name": args.name, "into": args.into, "development": body["development"],
                                                "validation": body["validation"]})
 
 
@@ -356,42 +401,47 @@ def cmd_terms(args) -> dict:
     ws = workspace(args)
     strategy = ws.strategy()
     if args.terms_command == "rank":
-        bad: list[str] = []
         if args.set:
             held_out = {n for n, d in ws.sets().items() if d.get("role") in {"validation", "benchmark"}}
             bad = [n for n in args.set if n in held_out]
             if bad and not args.allow_held_out:
-                raise UsageError(f"{', '.join(bad)} is held out; mining it would make its recall meaningless")
-            pmids = pmid_args(ws, [], args.set)
-        else:
-            pmids = ws.mining_pmids()
+                raise UsageError(f"{', '.join(bad)} is held out. Mining it would turn the entire set into development evidence.")
+        pmids = ws.mining_pmids(args.set, allow_held_out=args.allow_held_out)
         if not pmids:
-            raise UsageError("no mining records: add a seed or relevant set")
+            raise UsageError("no mining records: add seed or relevant records outside held-out sets")
         records = list(ws.ensure_records(pmids).values())
         body = {"ok": True, **terms.rank(ws.pubmed, records, strategy, fields=args.fields.split(","),
                                           budget=args.budget, min_df=args.min_df, include_covered=args.include_covered)}
-        return progress.attach(body, ws, "terms-rank", {"sets": sorted(set(args.set or [])), "held_out_mined": sorted(set(bad)),
+        affected = ws.record_mining([r["pmid"] for r in records])
+        body["exposed_cohorts"] = affected
+        return progress.attach(body, ws, "terms-rank", {"sets": sorted(set(args.set or [])), "held_out_mined": affected,
                                                         "records": body["records"], "candidates": body["candidates"],
                                                         "already_covered": body["already_covered"], "scored": len(body["scored"])})
-    versions = ws.versions()
-    if not versions:
+    evaluation = ws.last_evaluation()
+    if not evaluation or not measured(evaluation):
         raise UsageError("run psb eval first")
-    attempts = ws.attempts()
-    evaluation = attempts[-1]["evaluation"] if attempts else versions[-1]["evaluation"]
-    missed = [m["pmid"] for m in evaluation.get("misses", []) if not args.set or set(m["sets"]) & set(args.set)]
+    # Allow successive diagnoses of the same measurement, including --set filters.
+    # A change to the query or set membership would misattribute the diagnosis.
+    inputs = evaluation["inputs"]
+    if inputs["strategy"] != strategy.to_dict() or inputs["sets"] != ws.sets() or inputs["as_of"] != ws.pubmed.as_of:
+        raise UsageError("workspace changed since the last measurement. Run psb eval first")
+    selected = set(args.set or [])
+    missed = [m["pmid"] for m in evaluation.get("misses", []) if not selected or selected.intersection(m["sets"])]
     records = list(ws.ensure_records(missed).values())
     report = terms.miss_report(records, evaluation, strategy)
+    shown = [row["pmid"] for row in report]
+    affected = ws.record_mining(shown, via="terms miss", evaluation=evaluation)
+    shown_ids = set(shown)
     causes: dict[str, int] = {}
     for row in report:
         for found in row["diagnosis"]:
             causes[found["cause"]] = causes.get(found["cause"], 0) + 1
-    body = {"ok": True, "version": versions[-1]["version"], "misses": report,
+    body = {"ok": True, "version": evaluation["version"], "misses": report, "exposed_cohorts": affected,
             "causes": {name: terms.CAUSES[name] for name in terms.CAUSES if name in causes},
-            "note": "diagnosis gives, for each failing block, the likeliest reason it missed the record. "
-                    "Vocabulary from missed records is a candidate. Adding a term to recover a validation miss "
-                    "makes that set part of development; say so in the audit."}
-    return progress.attach(body, ws, "terms-miss", {"version": body["version"], "causes": causes,
-                                                    "misses": [m for m in evaluation.get("misses", []) if m["pmid"] in missed]})
+            "note": "Diagnosis identifies likely reasons for each miss. Test candidate terms with psb eval. "
+                    "Exposed validation and benchmark sets now count as development, even without query changes."}
+    return progress.attach(body, ws, "terms-miss", {"version": body["version"], "causes": causes, "exposed_cohorts": affected,
+                                                    "misses": [m for m in evaluation.get("misses", []) if m["pmid"] in shown_ids]})
 
 
 def cmd_critic(args) -> dict:
@@ -479,7 +529,7 @@ def cmd_cache(args) -> dict:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="psb", description="PubMed search builder tools")
     parser.add_argument("--workspace", help="run workspace (default: nearest directory with protocol.json)")
-    parser.add_argument("--no-cache", action="store_true", help="bypass the workspace NCBI cache")
+    parser.add_argument("--no-cache", action="store_true", help="bypass the workspace NCBI and OpenAlex caches")
     parser.add_argument("--env-file", help="read NCBI settings from this file instead of the skill's .env")
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -599,7 +649,7 @@ def build_parser() -> argparse.ArgumentParser:
     q.add_argument("--min-df", type=int, default=2)
     q.add_argument("--include-covered", action="store_true")
     q.add_argument("--allow-held-out", action="store_true")
-    q = tsub.add_parser("miss", help="diagnose missed known records from the last eval")
+    q = tsub.add_parser("miss", help="diagnose misses from the last eval. Exposed holdouts become development sets")
     q.add_argument("--set", action="append")
     p.set_defaults(func=cmd_terms)
 

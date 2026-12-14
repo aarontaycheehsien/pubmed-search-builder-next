@@ -46,6 +46,35 @@ def test_ablation_shows_what_each_block_costs(make_ws):
     assert ablation["asthma"]["known_gained"] == 0
 
 
+def test_search_reuse_is_limited_to_one_evaluation(make_ws):
+    ws, pm = setup(make_ws, limits=[{"clause": "english[la]", "rationale": "protocol"}])
+    write_json(ws.root / "protocol.json", dict(ws.protocol(), as_of="2020-01-01"))
+    first = evaluate(ws)
+    assert first["ok"] and first["count_without_limits"] == 2
+    assert len(pm.queries) == len(set(pm.queries))
+    assert pm.queries.count(first["query"]) == 1
+    assert first["lines"][-1]["translation"] == first["translation"]
+    assert first["ablation"][0]["count"] == 4
+    pm.queries.clear()
+    pm.atoms["english[la]"] = {"1"}
+    second = evaluate(ws)
+    assert second["count"] == second["lines"][-1]["count"] == 1
+    assert pm.queries.count(first["query"]) == 1
+
+
+def test_two_block_report_reuses_line_counts_and_uid_intersections(make_ws):
+    from psb import deliver
+    from test_guardrails import review, snapshot
+
+    blocks = [{**block, "terms": block["terms"][1:]} for block in BLOCKS]
+    ws, pm = setup(make_ws, blocks=blocks, sets={"seeds": ("seed", ["1", "2"])})
+    review(ws, snapshot(ws))
+    pm.queries.clear()
+    assert deliver.report(ws)["ok"]
+    # Five distinct search lines plus existence, two block checks and the full-query check.
+    assert len(pm.queries) == len(set(pm.queries)) == 9
+
+
 def test_limits_report_known_records_they_remove(make_ws):
     ws, _ = setup(make_ws, blocks=[BLOCKS[0]], limits=[{"clause": "english[la]", "rationale": "protocol"}])
     result = evaluate(ws)
@@ -144,6 +173,16 @@ def test_lossless_optional_block_on_keyword_found_records_reports_the_loss_as_un
     assert evaluate(ws)["optional_blocks"][0]["known"]["by_route"]["without_keyword_search"]["retrieved_now"] == 0
 
 
+def test_exposed_cohort_does_not_supply_an_optional_block_bound(make_ws):
+    ws, _ = optional_setup(make_ws, pmids=("1", "2"))
+    ws.save_set("seeds", "validation", ["1", "2"])
+    ws.record_mining(["2"])
+    [row] = evaluate(ws)["optional_blocks"]
+    assert row["known"]["by_route"]["without_keyword_search"]["retrieved_now"] == 2
+    assert row["known"]["loss_upper_95_percent"] is None
+    assert "unmeasured" in row["reading"]
+
+
 def test_optional_block_without_known_records_gives_counts_only(make_ws):
     ws, _ = make_ws(ATOMS)
     write_json(ws.root / "strategy.json", {"blocks": [BLOCKS[0]], "optional": [CHILD]})
@@ -178,6 +217,13 @@ def test_loss_upper_bound_matches_exact_binomial_values():
     assert loss_upper_bound(0, 10) == 25.9 and loss_upper_bound(0, 20) == 13.9 and loss_upper_bound(0, 30) == 9.5
     assert loss_upper_bound(1, 20) == 21.6 and loss_upper_bound(2, 50) == 12.1
     assert loss_upper_bound(0, 0) is None and loss_upper_bound(5, 5) == 100.0
+
+
+def test_large_binomial_tails_do_not_underflow():
+    # Exact binomial summation puts the first upper limit between 82.904% and 82.905%.
+    assert loss_upper_bound(400, 500) == 82.9
+    assert loss_upper_bound(198, 200) == 99.8
+    assert loss_upper_bound(500, 1000) == 52.6
 
 
 def test_optional_block_that_pubmed_rejects_does_not_stop_the_evaluation(make_ws):
@@ -230,6 +276,46 @@ def test_recall_lower_bound_comes_from_held_out_records_found_without_a_search(m
     assert "1 of the 2 held-out known records" in free["reading"]
 
 
+def test_incomplete_frame_withholds_estimate_until_screened_and_assigned(make_ws):
+    from psb import progress
+
+    ws, _ = make_ws(ATOMS)
+    write_json(ws.root / "strategy.json", {"blocks": BLOCKS})
+    record_batch(ws, "openalex:frame", "frame", ["1", "2", "3"], total=3)
+    progress.record_screening(ws, include=["1", "2"], reason="eligible")
+
+    def incomplete():
+        result = evaluate(ws)
+        frame = result["known_from_frame_sample"]
+        assert frame["recall_percent"] is None and frame["recall_lower_95_percent"] is None
+        message = " ".join(progress._eval_lines(result, ""))
+        assert "incomplete" in message and "within the frame at least" not in message
+        return frame
+
+    assert incomplete()["missing_from_sets"] == ["1", "2"]
+    ws.save_set("frame", "validation", ["1", "2"])
+    partial = incomplete()
+    assert partial["unscreened"] == 1 and partial["retrieved"] == 2
+    progress.record_screening(ws, include=["3"], reason="eligible")
+    assert incomplete()["missing_from_sets"] == ["3"]
+    ws.save_set("frame", "validation", ["1", "2", "3"])
+    complete = evaluate(ws)["known_from_frame_sample"]
+    assert complete["recall_percent"] == 66.7 and complete["recall_lower_95_percent"] == 13.5
+
+
+def test_frame_estimate_requires_an_entirely_held_out_sample(make_ws):
+    from psb import progress
+
+    ws, _ = setup(make_ws, sets={"seeds": ("seed", ["1"]), "frame": ("validation", ["2"])})
+    record_batch(ws, "openalex:frame", "frame", ["1", "2"], total=2)
+    progress.record_screening(ws, include=["1", "2"], reason="eligible")
+    ev = evaluate(ws)
+    frame = ev["known_from_frame_sample"]
+    assert frame["used_for_development"] == ["1"] and frame["retrieved"] == 2
+    assert frame["recall_percent"] is None and frame["recall_lower_95_percent"] is None
+    assert "used for development" in " ".join(progress._tier_lines(ev))
+
+
 # -- term impact: what each term alone adds to the final result ------------------------------------
 
 def test_term_impact_reports_records_and_known_records_only_one_term_retrieves(make_ws):
@@ -253,11 +339,11 @@ def test_term_impact_skips_a_blocks_only_term_and_survives_an_ncbi_error(make_ws
     ws, fake = setup(make_ws, blocks=lone)
     terms_measured = {row["term"] for row in evaluate(ws, term_impact=True)["term_impact"]["terms"]}
     assert terms_measured == {'"Child"[Mesh]', "child*[tiab]"}
-    answer, calls = fake.count, []
+    answer = fake.count
 
     def count(query, **kwargs):
-        calls.append(query)
-        if len(calls) > 3:
+        # Fail the leave-one-term-out query, regardless of the number of earlier requests.
+        if " AND " in query and '"Child"[Mesh]' not in query:
             raise NcbiError("PubMed is busy")
         return answer(query, **kwargs)
 

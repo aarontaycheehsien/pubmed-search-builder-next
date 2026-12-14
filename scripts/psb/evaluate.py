@@ -14,11 +14,14 @@ except the previous version's retrieved PMIDs, used for the diff.
 
 from __future__ import annotations
 
+import math
+from functools import cache
+
 from .ncbi import NcbiError
 from . import validation, mesh, syntax
-from .progress import attribution, batches, decisions
+from .progress import attribution, batches, decisions, frame_counts
 from .strategy import Block, Strategy, block_query, core_query, full_query, lint, numbered_lines, query_with_optional
-from .workspace import MINING_ROLES, ROLES, Workspace, now
+from .workspace import MINING_ROLES, ROLES, Workspace, exposed_pmids, now
 
 # A known record is independent of the searcher's wording when no psb search led to it: the user
 # supplied it, or it is on a review's reference list. A record found by a keyword search names the
@@ -34,7 +37,6 @@ REFERENCE_ROUTES = {"neighbors:refs", "openalex:refs"}
 # from is independent they are reported as their own tier, never pooled into the recall bound.
 FORWARD_ROUTES = {"neighbors:citedin", "openalex:citedin"}
 # A seeded random sample from an OpenAlex frame, screened before retrieval is checked.
-FRAME_ROUTES = {"openalex:frame"}
 ANCHOR_CONCENTRATION = 60.0
 ANCHOR_MIN_RECORDS = 5
 SUPPLIED = "supplied directly"
@@ -80,10 +82,19 @@ def loss_upper_bound(lost: int, total: int, confidence: float = 0.95) -> float |
     if lost >= total:
         return 100.0
 
+    # Bisection stays at p >= lost / total. Start with the largest mass in the
+    # lower tail and sum downwards. Starting at X=0 can underflow to zero even
+    # when the cumulative probability is near 0.05.
+    log_choose = math.lgamma(total + 1) - math.lgamma(lost + 1) - math.lgamma(total - lost + 1)
+
     def at_most(p: float) -> float:  # P(X <= lost) for X ~ Binomial(total, p)
-        term = cumulative = (1 - p) ** total
-        for k in range(lost):
-            term *= (total - k) / (k + 1) * p / (1 - p)
+        if p == 1:
+            return 0.0
+        term = cumulative = math.exp(log_choose + lost * math.log(p) + (total - lost) * math.log1p(-p))
+        for k in range(lost, 0, -1):
+            term *= k / (total - k + 1) * (1 - p) / p
+            if cumulative + term == cumulative:
+                break
             cumulative += term
         return cumulative
 
@@ -165,50 +176,67 @@ def _citation_tier(cited: set[str], held_out: set[str], hit: set[str]) -> dict:
                         "of the recall bound.") if cited else "No known record came from forward citations of independent records."}
 
 
-def frame_estimate(ws: Workspace, sets: dict, in_pubmed: set[str], hit: set[str], mined: set[str]) -> dict | None:
+def frame_estimate(inputs: dict, in_pubmed: set[str], hit: set[str], mined: set[str]) -> dict | None:
     """Recall within an OpenAlex frame, from a random sample screened before retrieval was checked.
 
     Membership is any frame batch, not the earliest batch: a frame record that a pilot happened to
     show first must still count, or the sample would lose the records the wording already finds.
     """
-    sampled: set[str] = set()
-    for batch in batches(ws):
-        if str(batch.get("via")) in FRAME_ROUTES:
-            sampled.update(str(p) for p in batch.get("pmids") or [])
-    if not sampled:
+    frame = inputs.get("frame")
+    if not frame:
         return None
-    screened = decisions(ws)
-    included = {p for p in sampled if (screened.get(p) or {}).get("decision") == "include"}
-    in_sets = {p for d in sets.values() for p in d.get("pmids", [])}
+    sampled = {p for draw in frame["draws"] for p in draw["pmids"]}
+    incomplete = [draw["batch"] for draw in frame["draws"]
+                  if not draw["sample"]["complete"] or len(set(draw["pmids"])) != draw["sample"]["eligible"]]
+    screened = frame["screened"]
+    included = {p for p in sampled if screened.get(p) == "include"}
+    in_sets = {p for d in inputs["sets"].values() for p in d.get("pmids", [])}
     present = included & in_pubmed
-    tested = present - mined
-    bound = loss_upper_bound(len(tested - hit), len(tested))
+    unscreened = len(sampled - screened.keys())
+    missing = sorted(included - in_sets, key=int)
+    developed = sorted(present & mined, key=int)
+    complete = not (incomplete or unscreened or missing or developed)
+    bound = loss_upper_bound(len(present - hit), len(present)) if complete else None
     estimate = {
         "sampled": len(sampled),
-        "screened": sum(1 for p in sampled if p in screened),
-        "unscreened": len(sampled - set(screened)),
-        "uncertain": sum(1 for p in sampled if (screened.get(p) or {}).get("decision") == "uncertain"),
+        "draws": [{"batch": d["batch"], **d["sample"]} for d in frame["draws"]],
+        "incomplete_batches": incomplete,
+        "screened": len(sampled) - unscreened,
+        "unscreened": unscreened,
+        "uncertain": sum(1 for p in sampled if screened.get(p) == "uncertain"),
         "screened_in": len(included),
-        "missing_from_sets": sorted(included - in_sets, key=int),
+        "missing_from_sets": missing,
+        "used_for_development": developed,
         "in_pubmed": len(present),
         "retrieved": len(present & hit),
-        "recall_percent": _recall(len(present & hit), len(present)),
+        "recall_percent": _recall(len(present & hit), len(present)) if complete else None,
         "recall_lower_95_percent": None if bound is None else round(100 - bound, 1),
     }
-    parts = []
-    if estimate["unscreened"] or estimate["missing_from_sets"]:
-        parts.append(f"{estimate['unscreened']} sampled records are unscreened and {len(estimate['missing_from_sets'])} "
-                     "screened-in records are in no set, so the estimate is incomplete: screen every sampled record and add "
-                     "every include to a held-out set, whether or not the strategy retrieves it.")
-    if present:
-        parts.append(f"{estimate['retrieved']} of the {len(present)} screened-in frame records are retrieved"
-                     + (f"; within the frame recall is at least {estimate['recall_lower_95_percent']}% (95% bound)"
-                        if estimate["recall_lower_95_percent"] is not None else "")
-                     + ". The frame is an OpenAlex topic classification, so this estimates recall within that frame, "
-                       "not overall.")
+    parts = [f"{draw['batch']} — {frame_counts(draw)}" for draw in estimate["draws"]]
+    if incomplete:
+        for draw in estimate["draws"]:
+            if draw.get("errors"):
+                parts.append(f"{draw['batch']} — " + ". ".join(draw["errors"]) + ".")
+        parts.append(f"OpenAlex sampling is incomplete for {', '.join(incomplete)}. Repeat the same draw with "
+                     "psb --no-cache sample before estimating frame recall.")
+    elif unscreened or missing:
+        parts.append(f"Screening or set assignment is incomplete ({unscreened} unscreened, "
+                     f"{len(missing)} included but missing from sets). Screen every sampled record and add "
+                     "every included record to a held-out set before estimating recall.")
+    if developed:
+        parts.append(f"The sample includes records used for development ({len(developed)}). "
+                     "A frame estimate needs a held-out sample.")
+    if bound is not None:
+        parts.append(f"The strategy retrieved {estimate['retrieved']} of {len(present)} screened-in frame records. "
+                     "The 95% lower bound on recall within this OpenAlex topic frame is "
+                     f"{estimate['recall_lower_95_percent']}%. It does not apply outside the frame.")
+    elif complete and included:
+        parts.append("No included records are in PubMed within the search window.")
     if estimate["uncertain"]:
-        parts.append(f"{estimate['uncertain']} uncertain records are left out of the estimate.")
-    estimate["reading"] = " ".join(parts) or "No frame record has been screened in yet."
+        parts.append(f"The estimate excludes records marked uncertain ({estimate['uncertain']}).")
+    if complete and not included:
+        parts.append("No frame record has been screened in yet.")
+    estimate["reading"] = " ".join(parts)
     return estimate
 
 
@@ -227,6 +255,7 @@ def citation_searches(ws: Workspace) -> list[dict]:
         rows.append({"batch": batch.get("batch"), "at": batch.get("at"), "index": "OpenAlex" if index == "openalex" else "PubMed",
                      "direction": " + ".join(directions), "seed_records": len(batch.get("from") or []),
                      "candidates": batch.get("total"), "shown": len(pmids),
+                     "truncated": batch.get("truncated", []),
                      "screened_in": sum(1 for p in pmids if (screened.get(p) or {}).get("decision") == "include")})
     return rows
 
@@ -270,8 +299,15 @@ def _optional_reading(entry: dict) -> str:
                 f"({saving}). Keep it out of the search, or broaden it and test again.")
     if entry.get("reduction_percent") is not None and entry["reduction_percent"] < OPTIONAL_MIN_REDUCTION:
         return f"AND-ing this block loses no known record but saves little: {saving}. Leave it out."
-    independent = known["by_route"]["without_keyword_search"]["retrieved_now"]
+    independent = known["loss_sample"]["retrieved_now"]
     bound = known["loss_upper_95_percent"]
+    if independent < known["by_route"]["without_keyword_search"]["retrieved_now"]:
+        risk = f"The 95% upper bound on loss is {bound}%." if bound is not None else "Loss is unmeasured."
+        advice = ("Test the block on fresh records before adding it." if independent < OPTIONAL_MIN_INDEPENDENT
+                  else "Consider adding the block and document the decision.")
+        return (f"AND-ing this block loses none of the {kept} known records retrieved now and {saving}. "
+                f"After excluding exposed sets, {independent} records found without a keyword search remain. "
+                f"{risk} {advice}")
     if independent < OPTIONAL_MIN_INDEPENDENT:
         return (f"AND-ing this block loses none of the {kept} known records retrieved now and {saving}. That is weak "
                 f"evidence: only {independent} of them were found independently of a keyword search (user seeds, a "
@@ -299,13 +335,18 @@ def _optional_entry(pm, strategy, block, result: dict, free_known: set, in_pubme
         lost = sorted(hit_full - kept, key=int)
         in_block = pm.among(block_query(block), in_pubmed) if alone["count"] else set()
         free = hit_full & free_known
+        # Preserve discovery-route counts even when an exposed cohort cannot inform the bound.
+        sample = free.copy()
+        for cohort in result["inputs"].get("exposed_cohorts", {}).values():
+            sample.difference_update(cohort["pmids"])
         by_route = {route: {"retrieved_now": len(members), "lost_if_added": len(members - kept)}
                     for route, members in (("without_keyword_search", free), ("from_keyword_search", hit_full - free))}
         entry["known"] = {
             "retrieved_now": len(hit_full), "lost_if_added": lost,
             "lost_by_set": {name: sorted(set(data.get("pmids", [])) & set(lost), key=int) for name, data in (sets or {}).items()
                             if set(data.get("pmids", [])) & set(lost)},
-            "loss_upper_95_percent": loss_upper_bound(len(free - kept), len(free)),
+            "loss_sample": {"retrieved_now": len(sample), "lost_if_added": len(sample - kept)},
+            "loss_upper_95_percent": loss_upper_bound(len(sample - kept), len(sample)),
             "by_route": by_route,
             "block_recall": {"retrieved": len(in_block), "of": len(in_pubmed), "recall_percent": _recall(len(in_block), len(in_pubmed))},
             "missed_now_but_in_block": sorted(in_block - hit_full, key=int),
@@ -448,20 +489,27 @@ def _measure(ws: Workspace, result: dict, *, term_counts: bool) -> None:
     pm = ws.pubmed
     full = result["query"]
     core = core_query(strategy)
-    search = pm.search(full, dated=False)
+
+    # Keep one answer per distinct, explicitly date-bounded query within this
+    # evaluation. A fresh report still checks every distinct query live.
+    @cache
+    def search_line(query: str) -> dict:
+        return pm.search(query, dated=False)
+
+    search = search_line(full)
     if search["count"] and not search.get("translation", "").strip():
         raise NcbiError("PubMed returned hits without a query translation")
     result.update(as_of=pm.as_of, count=search["count"], translation=search["translation"],
                   raw_diagnostics=search.get("raw_diagnostics"), translation_issues=search["issues"])
     if strategy.limits:
-        result["count_without_limits"] = pm.count(core)
+        result["count_without_limits"] = search_line(effective_query(core, pm.as_of))["count"]
 
     lines = result["lines"]
     for line in numbered_lines(strategy):
         if line["kind"] == "term" and not term_counts:
             continue
         query = effective_query(line["query"], pm.as_of)
-        found = pm.search(query, dated=False)
+        found = search_line(query)
         entry = {**line, "query": query, "count": found["count"], "translation": found["translation"],
                  "raw_diagnostics": found.get("raw_diagnostics"), "issues": list(found["issues"])}
         if found["count"] and not found.get("translation", "").strip():
@@ -469,29 +517,43 @@ def _measure(ws: Workspace, result: dict, *, term_counts: bool) -> None:
         if not found["count"] and line["kind"] == "term":
             entry["issues"].append({"severity": "warning", "code": "zero_hits", "message": "Zero hits: inspect spelling, restrictions and Boolean role; do not infer redundancy from seeds", "query": query, "translation": found["translation"]})
         lines.append(entry)
-    sets = ws.sets()
+    sets = result["inputs"]["sets"]
     known = sorted({p for data in sets.values() for p in data.get("pmids", [])})
     if not known:
         result["sets"] = {}
         result["note"] = "no PMID sets: recall not measured (add seeds, relevant, validation or benchmark sets)"
+        frame = frame_estimate(result["inputs"], set(), set(), set())
+        if frame:
+            result["known_from_frame_sample"] = frame
         _measure_optional(ws, strategy, result)
         return
 
     in_pubmed = pm.existing(known)
-    hit_full = pm.among(full, in_pubmed)
-    hit_core = pm.among(core, in_pubmed) if strategy.limits else hit_full
-    hit_block = {b.id: pm.among(block_query(b), in_pubmed) for b in strategy.blocks}
+
+    @cache
+    def known_hits(query: str) -> set[str]:
+        return pm.among(query, in_pubmed)
+
+    hit_full = known_hits(full)
+    hit_core = known_hits(core) if strategy.limits else hit_full
+    hit_block = {b.id: known_hits(block_query(b)) for b in strategy.blocks}
 
     free_known = without_keyword_search(ws, in_pubmed)
     mined = {p for data in sets.values() if data.get("role") in MINING_ROLES for p in data.get("pmids", [])}
+    cohorts = result["inputs"].get("exposed_cohorts", {})
+    mined.update(exposed_pmids(result["inputs"]))
     result["known_without_keyword_search"] = _free_recall(free_known, in_pubmed - mined, hit_full)
+    if cohorts and free_known and not (free_known - mined):
+        result["known_without_keyword_search"]["reading"] = (
+            "No unexposed records found without a keyword search remain for a recall bound. "
+            "Use a separate set of fresh held-out records for a new assessment.")
     anchors = anchor_profile(ws, free_known)
     result["known_without_keyword_search"]["anchors"] = anchors
     if _anchor_reading(anchors):
         result["known_without_keyword_search"]["reading"] += " " + _anchor_reading(anchors)
     cited = citation_from_independent(ws, in_pubmed) - free_known
     result["known_from_citation_of_independent"] = _citation_tier(cited, in_pubmed - mined, hit_full)
-    frame = frame_estimate(ws, sets, in_pubmed, hit_full, mined)
+    frame = frame_estimate(result["inputs"], in_pubmed, hit_full, mined)
     if frame:
         result["known_from_frame_sample"] = frame
     per_set = {}
@@ -511,6 +573,14 @@ def _measure(ws: Workspace, result: dict, *, term_counts: bool) -> None:
             "without_keyword_search": {"in_pubmed": len(set(present) & free_known),
                                        "retrieved": len(set(present) & free_known & hit_full)},
         }
+        if name in cohorts and data.get("role") not in MINING_ROLES:
+            per_set[name]["development_pmids"] = sorted(pmids, key=int)
+            per_set[name]["independence"] = "development recall, entire exposed set excluded from held-out bounds"
+            if "baseline" in cohorts[name]:
+                per_set[name]["pre_exposure"] = cohorts[name]["baseline"]
+        elif data.get("role") not in MINING_ROLES and (used := set(pmids) & mined):
+            per_set[name]["development_pmids"] = sorted(used, key=int)
+            per_set[name]["independence"] = f"mixed recall, {len(used)} of {len(pmids)} records used for development and excluded from held-out bounds"
     result["sets"] = per_set
     result["retrieved_known"] = sorted(hit_full)
     result["known_in_pubmed"] = sorted(in_pubmed)
@@ -534,9 +604,10 @@ def _measure(ws: Workspace, result: dict, *, term_counts: bool) -> None:
         ablation = []
         for block in strategy.blocks:
             without = core_query(strategy, exclude=block.id)
-            gained = pm.among(without, in_pubmed) - hit_core
+            gained = known_hits(without) - hit_core
+            count = search_line(effective_query(without, pm.as_of))["count"]
             ablation.append(
-                {"drop": block.id, "count": pm.count(without), "known_gained": len(gained), "gained_pmids": sorted(gained)}
+                {"drop": block.id, "count": count, "known_gained": len(gained), "gained_pmids": sorted(gained)}
             )
         result["ablation"] = ablation
     elif strategy.combine:

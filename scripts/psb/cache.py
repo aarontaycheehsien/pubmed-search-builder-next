@@ -43,15 +43,23 @@ class Cache:
         path = self._path(cache_key(endpoint, params))
         try:
             entry = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+            if not isinstance(entry, dict) or not isinstance(entry.get("body"), str):
+                raise ValueError("invalid cache entry")
+            stored_at = float(entry["stored_at"])
+        except (OSError, ValueError, TypeError, KeyError):
             self.misses += 1
             return None
         ttl = RECORD_TTL if endpoint in RECORD_ENDPOINTS else VOLATILE_TTL
-        if self._clock() - float(entry.get("stored_at", 0)) > ttl:
+        if self._clock() - stored_at > ttl:
             self.misses += 1
             return None
         self.hits += 1
-        return str(entry["body"]).encode("utf-8")
+        return entry["body"].encode("utf-8")
+
+    def discard(self, endpoint: str, params: Mapping[str, str]) -> None:
+        """Remove one response that failed validation, leaving unrelated entries intact."""
+        if self.enabled:
+            self._path(cache_key(endpoint, params)).unlink(missing_ok=True)
 
     def put(self, endpoint: str, params: Mapping[str, str], body: bytes) -> None:
         if not self.enabled:

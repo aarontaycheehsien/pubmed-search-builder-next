@@ -109,7 +109,10 @@ def problems(text: str, *, combination: bool = False) -> list[tuple[str, str]]:
             need_operand = False
         elif token.upper() in OPERATORS:
             if token not in OPERATORS:
-                found.append(("lowercase_operator", "Boolean operators must be uppercase outside quoted phrases"))
+                message = f"Write {token!r} as {token.upper()} outside quoted phrases."
+                if token.upper() == "NOT":
+                    message += " Start an exclusion limit with uppercase NOT, for example NOT animals[mh]."
+                found.append(("lowercase_operator", message))
             if need_operand:
                 found.append(("syntax", "Boolean operator has no left operand"))
             need_operand = True

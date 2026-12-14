@@ -121,3 +121,77 @@ def test_transport_retries_transient_http_and_redacts():
         Transport(opener=failing, sleep=lambda s: None).request("https://x/e", {"api_key": "K"})
     assert "api_key=K" not in str(info.value)
     assert redact_url("https://x/e?api_key=K&term=a") == "https://x/e?api_key=%2A%2A%2A&term=a"
+
+
+@pytest.mark.parametrize("ids", [["1"], ["1", "1"], ["1", "3"]])
+@pytest.mark.parametrize("query", ["", "asthma[tiab]"])
+def test_uid_intersections_reject_inconsistent_results_and_allow_retry(tmp_path, ids, query):
+    # Reported count, distinct IDs and the requested set must agree, even when dated.
+    transport = ScriptedTransport([esearch_body(2, ids), esearch_body(1, ["2"])])
+    pm = PubMed(transport=transport, cache=Cache(tmp_path), as_of="2024-01-01")
+    with pytest.raises(NcbiError, match="inconsistent PubMed UID"):
+        pm.among(query, ["1", "2"])
+    assert len(transport.calls) == 1
+    assert pm.among(query, ["1", "2"]) == {"2"}
+    assert pm.among(query, ["1", "2"]) == {"2"}
+    assert len(transport.calls) == 2
+
+
+def test_uid_intersections_validate_per_chunk_and_accept_zero(monkeypatch):
+    monkeypatch.setattr(ncbi, "UID_CHUNK", 2)
+    transport = ScriptedTransport([esearch_body(0), esearch_body(1, ["3"])])
+    pm = PubMed(transport=transport)
+    assert pm.existing(["1", "2", "3"]) == {"3"}
+
+
+@pytest.mark.parametrize("bad", [b"<html>busy</html>", b'{"esearchresult": {}}',
+                                 b'{"esearchresult":{"count":"7","idlist":[]}}'])
+def test_malformed_success_does_not_poison_next_search(tmp_path, bad):
+    transport = ScriptedTransport([bad, esearch_body(7)])
+    pm = PubMed(transport=transport, cache=Cache(tmp_path))
+    with pytest.raises(NcbiError):
+        pm.count("asthma[tiab]")
+    assert not list(tmp_path.glob("*/*.json"))
+    assert pm.count("asthma[tiab]") == 7
+    assert len(transport.calls) == 2
+
+
+@pytest.mark.parametrize("bad", [b"<truncated", b"<html>busy</html>"])
+def test_malformed_fetch_does_not_persist_as_empty_results(tmp_path, bad):
+    xml = b"<PubmedArticleSet><PubmedArticle><MedlineCitation><PMID>1</PMID></MedlineCitation></PubmedArticle></PubmedArticleSet>"
+    transport = ScriptedTransport([bad, xml])
+    pm = PubMed(transport=transport, cache=Cache(tmp_path))
+    with pytest.raises(NcbiError):
+        pm.fetch(["1"])
+    assert pm.fetch(["1"])[0]["pmid"] == "1"
+    assert pm.fetch(["1"])[0]["pmid"] == "1"
+    assert len(transport.calls) == 2
+
+
+def test_legacy_malformed_hit_is_evicted_before_live_fetch(tmp_path):
+    params = {"db": "mesh", "term": "asthma", "retmode": "json", "retmax": "10"}
+    cache = Cache(tmp_path)
+    cache.put("esearch.fcgi", params, esearch_body(1, []))
+    transport = ScriptedTransport([b'{}', esearch_body(1, ["68001249"])])
+    pm = PubMed(transport=transport, cache=cache)
+    with pytest.raises(NcbiError):
+        pm.mesh_search("asthma")
+    assert len(transport.calls) == 1 and cache.get("esearch.fcgi", params) is None
+    assert pm.mesh_search("asthma") == ["68001249"]
+
+
+def test_incomplete_summary_is_not_cached(tmp_path):
+    transport = ScriptedTransport([b'{"result":{"uids":["1"]}}',
+                                   b'{"result":{"uids":["1"],"1":{"title":"Recovered"}}}'])
+    pm = PubMed(transport=transport, cache=Cache(tmp_path))
+    with pytest.raises(NcbiError, match="incomplete summary"):
+        pm.summaries(["1"])
+    assert pm.summaries(["1"])["1"]["title"] == "Recovered"
+
+
+def test_invalid_cache_entry_is_a_miss(tmp_path):
+    cache = Cache(tmp_path)
+    cache.put("esearch.fcgi", {}, b"old")
+    path = next(tmp_path.glob("*/*.json"))
+    path.write_text('{"stored_at": null}', encoding="utf-8")
+    assert cache.get("esearch.fcgi", {}) is None and cache.misses == 1
