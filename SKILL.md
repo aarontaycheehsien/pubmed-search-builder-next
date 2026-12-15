@@ -113,7 +113,8 @@ build these sets before drafting (skip at `quick` depth when there are no seeds)
   - `psb neighbors`.
   - At `thorough` depth, draw a frame sample with `psb sample --source openalex --purpose frame
     --topic T...`. If the draw is incomplete, repeat it with `psb --no-cache sample` using the
-    same topic, size, seed and date window. Withhold frame recall until the draw is complete.
+    same topic, size, seed and date window. If it fails the same way again, draw with a different
+    `--seed`. Withhold frame recall until a draw of that frame and size is complete.
     Screen every sampled record and add every include to a `validation` set
     before looking at retrieval.
 
