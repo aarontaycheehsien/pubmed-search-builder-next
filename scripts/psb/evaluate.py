@@ -19,7 +19,7 @@ from functools import cache
 
 from .ncbi import NcbiError
 from . import validation, mesh, syntax
-from .progress import attribution, batches, decisions, frame_counts
+from .progress import FRAME_RETRY, attribution, batches, decisions, frame_counts
 from .strategy import Block, Strategy, block_query, core_query, full_query, lint, numbered_lines, query_with_optional
 from .workspace import MINING_ROLES, ROLES, Workspace, exposed_pmids, now
 
@@ -217,8 +217,7 @@ def frame_estimate(inputs: dict, in_pubmed: set[str], hit: set[str], mined: set[
         for draw in estimate["draws"]:
             if draw.get("errors"):
                 parts.append(f"{draw['batch']} — " + ". ".join(draw["errors"]) + ".")
-        parts.append(f"OpenAlex sampling is incomplete for {', '.join(incomplete)}. Repeat the same draw with "
-                     "psb --no-cache sample before estimating frame recall.")
+        parts.append(f"OpenAlex sampling is incomplete for {', '.join(incomplete)}. {FRAME_RETRY}")
     elif unscreened or missing:
         parts.append(f"Screening or set assignment is incomplete ({unscreened} unscreened, "
                      f"{len(missing)} included but missing from sets). Screen every sampled record and add "

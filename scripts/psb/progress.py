@@ -319,8 +319,18 @@ def decisions(ws: Workspace) -> dict[str, dict]:
     return latest
 
 
+FRAME_RETRY = ("Repeat the same draw with psb --no-cache sample. If it fails the same way again, draw with a "
+               "different --seed: a complete draw of the same frame and size replaces a failed one.")
+
+
 def frame_inputs(ws: Workspace) -> dict:
-    """A retry can resolve a shortfall, but must never drop an earlier complete draw."""
+    """A retry can resolve a shortfall, but must never drop an earlier complete draw.
+
+    A complete draw of the same frame and size resolves a failed draw whatever its seed: a seeded
+    draw that failed on OpenAlex data (a work without a PMID) fails again with that seed. Whether a
+    draw fails depends on OpenAlex, never on what the strategy retrieves, so replacing a failed draw
+    does not select draws by their recall.
+    """
     complete, pending = {}, {}
     for batch in batches(ws):
         if batch.get("via") != "openalex:frame":
@@ -336,12 +346,13 @@ def frame_inputs(ws: Workspace) -> dict:
             sample = {"requested": requested, "expected": expected, "eligible": len(pmids),
                       "complete": len(set(pmids)) == expected}
         key = query if query.startswith("OpenAlex frame:") else batch["batch"]
+        frame = re.sub(r", seed -?\d+\)$", ")", key)
         draw = {"batch": batch["batch"], "query": query, "pmids": pmids, "sample": sample}
         if sample["complete"] and len(set(pmids)) == sample["eligible"]:
-            pending.pop(key, None)
+            pending.pop(frame, None)
             complete.setdefault((key, tuple(pmids)), draw)
         else:
-            pending[key] = draw
+            pending[frame] = draw
     draws = [*complete.values(), *pending.values()]
     if not draws:
         return {}
@@ -481,7 +492,7 @@ def _search_event(purpose: str):
         if data.get("warning"):
             lines.append("- " + data["warning"])
             if purpose == "frame":
-                lines.append("- Frame recall withheld. Repeat the same sample with psb --no-cache sample before screening.")
+                lines.append("- Frame recall withheld. " + FRAME_RETRY)
                 return PURPOSES[purpose], lines
         if shown is None:
             lines.append("- Count only; no records shown")

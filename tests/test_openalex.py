@@ -418,8 +418,44 @@ def test_sample_checks_pmid_mapping_and_changed_counts_even_with_enough_works(ws
     ws.openalex = OpenAlex(transport=Transport([result_page(150, range(1, 101)), json.dumps(final).encode()]), api_key="")
     code, out = psb(capsys, "sample", "--source", "openalex", "--purpose", "frame", "--topic", "T2", "--n", "150")
     assert code == 1 and out["sample"]["unique_works"] == 150 and out["sample"]["eligible"] == 148
-    assert "changed the sample count" in out["error"] and "2 missing or repeated PMIDs" in out["error"]
+    assert "changed the sample count" in out["error"] and "1 sampled work without a PMID" in out["error"]
     assert evaluate(ws)["known_from_frame_sample"]["recall_lower_95_percent"] is None
+
+
+def test_one_pmid_held_as_two_works_is_screened_once_and_does_not_fail_the_draw(ws, capsys):
+    ws.openalex.add("W10", pmid="9", topic=("T2", "School health"))  # an OpenAlex duplicate of W9
+    code, out = psb(capsys, "sample", "--source", "openalex", "--purpose", "frame", "--topic", "T2", "--n", "10")
+    assert code == 0 and out["sample"]["complete"] and not out["sample"]["errors"]
+    assert (out["sample"]["unique_works"], out["sample"]["unique_pmids"], out["sample"]["eligible"]) == (6, 5, 5)
+    assert [r["pmid"] for r in out["records"]] == ["5", "6", "7", "8", "9"]
+    progress.record_screening(ws, include=["5", "6", "7", "8", "9"], reason="eligible")
+    ws.save_set("frame", "validation", ["5", "6", "7", "8", "9"])
+    frame = evaluate(ws)["known_from_frame_sample"]
+    assert not frame["incomplete_batches"] and frame["recall_percent"] is not None
+
+
+def test_a_draw_that_fails_on_openalex_data_is_replaced_by_a_complete_draw_with_another_seed(ws, capsys):
+    for wid, pmid in (("W30", "10"), ("W31", "11"), ("W32", "unmapped")):
+        ws.openalex.add(wid, pmid=pmid, topic=("T3", "Rare topic"))
+    args = ("sample", "--source", "openalex", "--purpose", "frame", "--topic", "T3", "--n", "2")
+    for _ in range(2):  # Seed 1 draws W32, which has no usable PMID, on every retry.
+        code, out = psb(capsys, "--no-cache", *args, "--seed", "1")
+        assert code == 1 and "1 sampled work without a PMID" in out["error"] and "--seed" in out["note"]
+    progress.record_screening(ws, include=["10", "11"], reason="eligible")
+    ws.save_set("frame", "validation", ["10", "11"])
+    frame = evaluate(ws)["known_from_frame_sample"]
+    assert frame["incomplete_batches"] == ["C2"] and frame["recall_percent"] is None
+    assert "different --seed" in frame["reading"]
+
+    code, out = psb(capsys, *args, "--seed", "4")
+    assert code == 0 and [r["pmid"] for r in out["records"]] == ["10", "11"]
+    frame = evaluate(ws)["known_from_frame_sample"]
+    assert [d["batch"] for d in frame["draws"]] == ["C3"] and not frame["incomplete_batches"]
+    assert frame["sampled"] == 2 and frame["recall_percent"] is not None
+
+    # A failure of a different size is a different request and still withholds recall.
+    code, _ = psb(capsys, *args[:-1], "3", "--seed", "4")
+    assert code == 1 and evaluate(ws)["known_from_frame_sample"]["incomplete_batches"] == ["C4"]
 
 
 def test_complete_draws_survive_retries_and_only_frame_screening_changes_the_snapshot(ws):

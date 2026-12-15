@@ -202,9 +202,14 @@ def frame_sample(ws: Workspace, topics: list[str], *, n: int, seed: int) -> dict
         filters.append(f"to_publication_date:{ws.as_of()}")
     draw = {}
     works, total = ws.openalex.sample(filters=filters, n=n, seed=seed, stats=draw)
-    mapped = {p: w for w in works if (p := pmid_of(w))}
-    if len(mapped) != len(works):
-        draw["errors"].append(f"{len(works) - len(mapped)} missing or repeated PMIDs")
+    mapped: dict[str, dict] = {}
+    for work in works:
+        if pmid := pmid_of(work):
+            # OpenAlex sometimes holds one PubMed record as two works. The draw is still a random
+            # sample of PMIDs to screen, so count the PMID once rather than fail every retry.
+            mapped.setdefault(pmid, work)
+    if missing := sum(1 for w in works if not pmid_of(w)):
+        draw["errors"].append(f"{progress._plural(missing, 'sampled work')} without a PMID")
     dated = _dated(ws, mapped)
     draw.update(unique_pmids=len(mapped), eligible=len(dated), outside_window=sorted(mapped.keys() - dated, key=int),
                 complete=not draw["errors"])
@@ -221,7 +226,7 @@ def frame_sample(ws: Workspace, topics: list[str], *, n: int, seed: int) -> dict
 
     if not draw["complete"]:
         body["error"] = "Incomplete OpenAlex sample. " + ". ".join(draw["errors"]) + "."
-        body["note"] = "Retry the same sample with --no-cache before screening. Frame recall is withheld."
+        body["note"] = "Frame recall is withheld. " + progress.FRAME_RETRY
     # Persist even an empty, incomplete response. Failure here must reach the caller,
     # outside the best-effort progress renderer.
     batch = progress.record_batch(ws, "openalex:frame", f"Frame sample {progress.code(progress.clean(query, 80))}",
