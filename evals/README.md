@@ -172,3 +172,16 @@ Run `python evals/sol_pilot.py` with PubMed configured to recheck the exact resu
 benchmark hits, paired losses and gains, and additional reference-list hits. This uses
 the current PubMed index and the harness cache. It does not regenerate the strategies.
 Only development fixtures with the same hash as the original pilot can be replayed.
+
+## Six-topic Sol design comparison
+
+[The controlled comparison](../docs/sol-design-comparison.md) tests search wording and
+structure across three repetitions of six development questions. The [saved designs](cases/sol-designs.json)
+include the prompts and three query components per pair. Each challenged query is the union
+of the revised search and its matched supplement.
+
+Run `python evals/sol_designs.py > sol-scores.json` from the repository root with PubMed configured.
+The output includes counts, benchmark retrieval, seed hits, translation issue codes, and PMIDs
+lost or gained relative to the original search in each pair. The replay uses the current
+PubMed index and harness cache. The script checks fixture hashes and refuses non-development
+topics. It does not regenerate drafts or issue a validated search for clinical use.

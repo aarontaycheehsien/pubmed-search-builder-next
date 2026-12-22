@@ -132,7 +132,10 @@ method may need a more specific population. Group the paths with `combine`, as i
 See [testing alternative search paths](references/search-paths.md) for the workflow
 and [the development study](docs/screening-load.md) for observed tradeoffs. In a
 [paired Sol pilot](docs/sol-screening-pilot.md), one search shrank by 18.5% and the other
-grew by 7.1%. The combined workload barely changed.
+grew by 7.1%. The combined workload barely changed. In a separate
+[six-topic design comparison](docs/sol-design-comparison.md), the revised searches
+retrieved 96.4% of non-seed benchmark records versus 94.7% for the originals, at a
+6.0% increase in results. Review each proposed change for losses and workload.
 
 ## How known relevant records are used
 
