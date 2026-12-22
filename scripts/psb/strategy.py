@@ -174,6 +174,16 @@ def apply_limits(query: str, limits: list[Limit]) -> str:
     return query
 
 
+def entry_date_filter(as_of: str) -> str:
+    import datetime
+    bound = datetime.date.fromisoformat(as_of).strftime("%Y/%m/%d")
+    return f'("1800/01/01"[edat] : "{bound}"[edat])'
+
+
+def effective_query(query: str, as_of: str | None) -> str:
+    return f"({query}) AND {entry_date_filter(as_of)}" if as_of else query
+
+
 def full_query(strategy: Strategy) -> str:
     return apply_limits(core_query(strategy), strategy.limits)
 

@@ -109,6 +109,31 @@ The core loop is:
 
 **construct → execute → measure → diagnose → revise → critique → validate**
 
+## Reducing screening workload
+
+Give the agent an approximate screening capacity if you have one. It is recorded as
+`screening_budget` in `protocol.json`. The target triggers a review of large searches.
+It never truncates the returned records or authorizes a loss of known papers.
+
+For a broad search, test whether two ways of describing an eligible study can share
+the work. A distinctive method may need only a broad population description. A generic
+method may need a more specific population. Group the paths with `combine`, as in
+`(population AND named_method) OR (specific_population AND method_family)`.
+`psb eval` measures the records and known PMIDs unique to each path.
+
+- Use `psb eval --compare-version 1 --brief` to compare against a measured broad
+  version. Review both the additions and removals, even if total recall is unchanged.
+- Use `psb neighbors --set seeds --outside-strategy` to check Similar Articles for
+  candidates beyond the current search and known sets. Screen these separately.
+- Use `psb audit-plan --remaining 10000 --found 50 --target 95` to plan a one-time
+  random check of deferred records if the review protocol allows it. The calculation
+  applies only to the retrieved pool and cannot detect studies the search missed.
+
+See [testing alternative search paths](references/search-paths.md) for the workflow
+and [the development study](docs/screening-load.md) for observed tradeoffs. In a
+[paired Sol pilot](docs/sol-screening-pilot.md), one search shrank by 18.5% and the other
+grew by 7.1%. The combined workload barely changed.
+
 ## How known relevant records are used
 
 Classify each known relevant record by source and role, then apply the corresponding safeguards.

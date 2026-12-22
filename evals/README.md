@@ -125,3 +125,50 @@ Gold sets are small (6-116 records), so one missed record can move recall by sev
 agent runs vary. Compare sources with several runs per topic and look at per-topic wins and
 losses rather than one mean. A component earns its place in the skill only when it improves
 recall or workload across topics at an acceptable cost.
+
+## Screening load experiments
+
+[Findings, topic results and limitations](../docs/screening-load.md)
+
+```bash
+python evals/screening.py --summary
+python evals/screening.py --latest --summary
+python evals/screening.py --branches --summary
+python evals/screening.py Bos_2018 Kwok_2020
+```
+
+These are live NCBI replays on development topics only. Omit `--summary` for one JSON object per
+topic with card names, diagnostic counts, matched benchmark PMIDs and distinct screen counts.
+Search and link responses share a cache in `evals/.cache/screening` for 24 hours.
+
+The default uses the first successful unseeded Codex card by run timestamp from each of
+`ours` (including the earlier `pubmed-search-builder-next` label) and `lean-optimal`.
+`--latest` uses the last instead. The queries retain their internal limits. Like
+`replay.py compare`, this adds the same PubMed Create Date cutoff to both. This can give
+different counts and denominators from the original Entrez Date scorecards.
+
+The seed comparison takes the search matching more fixture seeds, breaking ties by fewer
+results and then preferring the builder. For each allowance, include the entire second
+search if the number of additional non-seed records fits. The Similar Articles variant adds
+all distinct, date-eligible PubMed neighbours of the eligible seeds, once. ELink uses
+present-day links. The two fixtures without seeds get no supplement. Seed PMIDs count
+towards neither workload nor recall here.
+
+`--branches` replays the six hand-edited development examples in
+[`cases/screening.json`](cases/screening.json). The primary query runs alone, with the initial
+supplement OR-ed in, and with the revised supplement instead (null keeps the primary alone).
+Apply the archived limit to the whole expression. This comparison includes the full benchmark,
+including seeds. The extra Welling row in JSON isolates the publication-date effect.
+The examples use knowledge of the answer key and are unsuitable for independent evaluation.
+
+## Sol screening pilot
+
+[Four direct Sol runs](../docs/sol-screening-pilot.md) compare the original builder with
+the search path workflow on two development topics. The saved strategies and measurements
+are in [the pilot file](cases/sol-screening-pilot.json). These runs are separate from
+driver-generated scorecards. The exploratory posthoc queries used the answer keys.
+
+Run `python evals/sol_pilot.py` with PubMed configured to recheck the exact result counts,
+benchmark hits, paired losses and gains, and additional reference-list hits. This uses
+the current PubMed index and the harness cache. It does not regenerate the strategies.
+Only development fixtures with the same hash as the original pilot can be replayed.

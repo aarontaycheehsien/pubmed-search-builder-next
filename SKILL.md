@@ -56,19 +56,22 @@ under review, never evidence of scope.
 
 In one message, also ask for: known relevant articles (PMIDs, DOIs, PMCIDs; optional), the
 depth (`quick`, `standard` or `thorough`; default `standard`), and any required limits such as
-study designs, dates or languages. That message is the text of `psb progress intake-request`; add
+study designs, dates or languages. Ask for the approximate number of PubMed records the team
+can screen if known. That message is the text of `psb progress intake-request`; add
 `--have-question` when you already have the question. When the user says to proceed without
 answers, use the defaults and record the assumptions in `protocol.json` `notes`.
 
 Create the workspace: `psb init <run-dir> --question "..."`. Keep all build files inside it.
-Record the depth, limits and notes in `protocol.json`, then run `psb progress intake`.
+Record the depth, limits and notes in `protocol.json`. Set `screening_budget` to the team's
+positive integer target or null if unknown. This is a planning target for review screening,
+separate from the smaller discovery budget. Run `psb progress intake`.
 
 ### 2. Scope
 
 Read `references/scope.md`. Fill `protocol.json`:
 
 - `concepts`: each candidate concept with `id`, `name`, `role` and `rationale`.
-  Roles: `search` (an AND-ed block), `screen` (handled at screening, not searched), `optional`
+  Roles: `search` (a block in one or more search paths), `screen` (handled at screening, not searched), `optional`
   (not searched; drafted as an optional block so `psb eval` measures what AND-ing it would
   save and lose).
 - `eligibility`: include and exclude criteria for screening.
@@ -145,7 +148,10 @@ Draft each `optional` concept the same way, under `optional` in `strategy.json` 
 a block). Give it the broad descriptive layer a fragile concept needs. An optional block is
 never part of the query.
 
-If you use `combine`, reference every searched block by its ID. Write each required limit
+If the result is likely large, plan two ways for an eligible record to match. Read
+`references/search-paths.md`. Use `combine` to join fully grouped paths with OR, e.g.
+`(broad_population AND specific_method) OR (specific_population AND method_family)`.
+Reference every searched block by its ID. Write each required limit
 in `strategy.json` under `limits` as an object with a `clause` and a `rationale`.
 
 ### 5. Test and revise
@@ -178,9 +184,18 @@ records, leave-one-block-out ablation, and what changed since the previous versi
     block is AND-ed: record it as out of reach. Do not widen a block for such a record.
 - Never silently lose a previously retrieved known record (`since_previous.known_lost`).
   Either revert, or say in the note why the loss is acceptable.
+- When the draft exceeds the team's screening budget or 10,000 records, or an important
+  restriction loses known papers, **test a complementary search path** before deleting
+  useful vocabulary or imposing that restriction everywhere. Preserve the broad version.
+  Follow `references/search-paths.md` and run `psb eval --compare-version N --brief --note "..."`
+  against it. Retest both versions on the same known records from all sources. Check
+  `path_impact`, `comparison.known_by_set` and both differences. Gains never cancel a
+  known loss. A path with no unique known hits can still be important for eligible records
+  with different wording. If no credible alternative exists, explain why. Retain the broad query
+  if a reduction cannot be justified. The budget never authorizes a known loss.
 - Cut noise only when the count justifies it and no known record is lost. When `psb eval`
-  returns `large_result` (more than 10,000 records), or the result is larger than the user
-  can screen, run `psb eval --term-impact` once before the critic step. For each term it gives
+  returns `large_result` (over the stated target or 10,000 records), run
+  `psb eval --term-impact` once before the critic step. For each term it gives
   the records only that term retrieves and the known records only it retrieves, which a
   term's own line count does not show. Look at what a high-impact term alone finds
   (`psb sample --purpose noise-check --file <sample_file> --random`) before dropping it.
@@ -194,6 +209,11 @@ records, leave-one-block-out ablation, and what changed since the previous versi
   its role to `search`; otherwise leave it under `optional`, so the audit shows it was tested.
 - A one-block search is a result to measure, not a default. Before you settle on one, test the
   most reliably named unsearched concept as an optional block.
+
+If wording gaps remain and development seeds exist, consider a separate Similar Articles
+check with `psb neighbors --set seeds --outside-strategy`. Screen and report any additions
+separately. Never presume a ranked end of the result is safe to skip. See
+`references/search-paths.md` for the optional statistical audit plan.
 
 A phrase-index warning is a mandatory review, not proof of zero hits. Read the phrase decision
 tree in `references/validation.md`. Inspect the individual clause's translation; test a justified

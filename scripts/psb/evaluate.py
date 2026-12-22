@@ -18,9 +18,9 @@ import math
 from functools import cache
 
 from .ncbi import NcbiError
-from . import validation, mesh, syntax
+from . import validation, mesh, syntax, workload
 from .progress import FRAME_RETRY, attribution, batches, decisions, frame_counts
-from .strategy import Block, Strategy, block_query, core_query, full_query, lint, numbered_lines, query_with_optional
+from .strategy import Block, Strategy, block_query, core_query, effective_query, full_query, lint, numbered_lines, query_with_optional
 from .workspace import MINING_ROLES, ROLES, Workspace, exposed_pmids, now
 
 # A known record is independent of the searcher's wording when no psb search led to it: the user
@@ -255,6 +255,8 @@ def citation_searches(ws: Workspace) -> list[dict]:
                      "direction": " + ".join(directions), "seed_records": len(batch.get("from") or []),
                      "candidates": batch.get("total"), "shown": len(pmids),
                      "truncated": batch.get("truncated", []),
+                     **({"outside_strategy": batch["outside_strategy"],
+                         "screened": sum(p in screened for p in pmids)} if batch.get("outside_strategy") else {}),
                      "screened_in": sum(1 for p in pmids if (screened.get(p) or {}).get("decision") == "include")})
     return rows
 
@@ -421,15 +423,9 @@ def _term_impact(ws: Workspace, strategy: Strategy, result: dict, hit_full: set[
     return {"count": count, "terms": rows, "reading": reading}
 
 
-def effective_query(query: str, as_of: str | None) -> str:
-    if not as_of:
-        return query
-    import datetime
-    bound = datetime.date.fromisoformat(as_of).strftime("%Y/%m/%d")
-    return f'({query}) AND ("1800/01/01"[edat] : "{bound}"[edat])'
-
-
-def evaluate(ws: Workspace, *, term_counts: bool = True, term_impact: bool = False) -> dict:
+def evaluate(ws: Workspace, *, term_counts: bool = True, term_impact: bool = False,
+             compare_version: int | None = None) -> dict:
+    baseline = workload.comparison_baseline(ws, compare_version) if compare_version is not None else None
     inputs = validation.input_snapshot(ws)
     result = {"inputs": inputs, "input_sha256": validation.digest(inputs), "run_date": now(),
               "lint": lint(ws.strategy(), concepts=inputs["protocol"].get("concepts") or []),
@@ -449,15 +445,26 @@ def evaluate(ws: Workspace, *, term_counts: bool = True, term_impact: bool = Fal
             result["vocabulary"], vocabulary_issues = mesh.validate_query(ws.pubmed, result["query"], result["run_date"])
             collected.extend(vocabulary_issues)
             _measure(ws, result, term_counts=term_counts)
+            if baseline is not None:
+                try:
+                    result["comparison"] = workload.compare_version(ws, result, baseline, compare_version)
+                except NcbiError as exc:
+                    result["comparison"] = {"version": compare_version, "error": str(exc)}
+            budget = inputs["protocol"].get("screening_budget")
+            if budget is not None:
+                result["screening_budget"] = {"target": budget, "over_by": max(0, result["count"] - budget)}
+            threshold = min(budget, LARGE_RESULT) if budget is not None else LARGE_RESULT
             if term_impact:
                 try:
                     result["term_impact"] = _term_impact(ws, ws.strategy(), result, set(result.get("retrieved_known") or []))
                 except NcbiError as exc:  # a diagnostic: it must not stop the evaluation
                     result["term_impact"] = {"error": str(exc), "reading": "Not measured: PubMed did not answer."}
-            elif (result.get("count") or 0) > LARGE_RESULT:
+            elif (result.get("count") or 0) > threshold:
                 measured = any((ws.root / "impact").glob("*.txt"))
                 result["large_result"] = {
-                    "count": result["count"], "threshold": LARGE_RESULT, "term_impact_measured": measured,
+                    "count": result["count"], "threshold": threshold, "term_impact_measured": measured,
+                    "path_advice": ("Test complementary paths with combine, then use --compare-version to check "
+                                    "both differences against the broad search. Never cut a path to meet a budget alone."),
                     "advice": ("The result is still large. Term impact was measured for an earlier version of the "
                                "strategy: run psb eval --term-impact again only if the blocks have changed much since."
                                if measured else
@@ -518,6 +525,18 @@ def _measure(ws: Workspace, result: dict, *, term_counts: bool) -> None:
         lines.append(entry)
     sets = result["inputs"]["sets"]
     known = sorted({p for data in sets.values() for p in data.get("pmids", [])})
+    in_pubmed = pm.existing(known) if known else set()
+
+    @cache
+    def known_hits(query: str) -> set[str]:
+        return pm.among(query, in_pubmed) if in_pubmed else set()
+
+    hit_full = known_hits(full)
+    if strategy.combine:
+        try:
+            workload.path_impact(ws, strategy, result, search_line, known_hits, hit_full, in_pubmed)
+        except NcbiError as exc:
+            result["path_impact"] = {"error": str(exc), "reading": "Path contributions could not be verified."}
     if not known:
         result["sets"] = {}
         result["note"] = "no PMID sets: recall not measured (add seeds, relevant, validation or benchmark sets)"
@@ -527,13 +546,6 @@ def _measure(ws: Workspace, result: dict, *, term_counts: bool) -> None:
         _measure_optional(ws, strategy, result)
         return
 
-    in_pubmed = pm.existing(known)
-
-    @cache
-    def known_hits(query: str) -> set[str]:
-        return pm.among(query, in_pubmed)
-
-    hit_full = known_hits(full)
     hit_core = known_hits(core) if strategy.limits else hit_full
     hit_block = {b.id: known_hits(block_query(b)) for b in strategy.blocks}
 
@@ -588,7 +600,7 @@ def _measure(ws: Workspace, result: dict, *, term_counts: bool) -> None:
     result["misses"] = [
         {
             "pmid": pmid,
-            "failing_blocks": [b.id for b in strategy.blocks if pmid not in hit_block[b.id]],
+            "failing_blocks": [] if pmid in hit_core else [b.id for b in strategy.blocks if pmid not in hit_block[b.id]],
             "lost_to_limits": pmid in hit_core and pmid not in hit_full,
             "sets": [name for name, data in sets.items() if pmid in data.get("pmids", [])],
         }

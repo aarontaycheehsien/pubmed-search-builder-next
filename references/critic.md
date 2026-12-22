@@ -89,3 +89,11 @@ do not authorize delivery.
   `filter` finding cannot be overridden, nor can any technical blocker. An override answers one
   round: after a verification round, make it again if the finding is still open.
 - Otherwise deliver the diagnostic handoff.
+
+## Review alternative paths
+
+Check that each OR path is parenthesized, serves the same eligibility criteria and shares
+the intended limits. Examine unique known hits and the comparison with the broad fallback,
+including losses offset by gains elsewhere. Ask which eligible descriptions can no longer
+match any path. A team workload target, a small sample of negatives and perfect seed recall
+cannot by themselves justify a cut. Check that supplementary retrieval has its own count.

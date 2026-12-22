@@ -9,8 +9,8 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from . import validation
-from .evaluate import evaluate, compare, effective_query
-from .strategy import Strategy, full_query, numbered_lines
+from .evaluate import evaluate, compare
+from .strategy import Strategy, effective_query, entry_date_filter, full_query, numbered_lines
 from .workspace import Workspace, WorkspaceError, ROLES, measured, now, read_json, write_json, sha256_text
 
 DOMAINS = ["translation", "operators", "subject_headings", "text_words", "syntax", "limits_filters"]
@@ -129,7 +129,11 @@ def latest_evaluation(ws: Workspace) -> dict:
 
 
 def _line_table(evaluation: dict) -> list[str]:
-    rows = ["| # | Search | Results | Diagnostics |", "|---:|---|---:|---|"]
+    rows = []
+    if cutoff := evaluation.get("as_of"):
+        rows += [f"Every numbered count includes the same PubMed Entry Date filter `AND {entry_date_filter(cutoff)}`. "
+                 "Apply it once to the entire grouped expression when rerunning the search.", ""]
+    rows += ["| # | Search | Results | Diagnostics |", "|---:|---|---:|---|"]
     for line in evaluation.get("lines", []):
         text = line["text"].replace("|", "\\|")
         issues = "; ".join(f"{i['severity']}: {i['code']}" for i in line.get("issues", [])) or "none"
@@ -158,7 +162,62 @@ def _scope_section(evaluation: dict) -> list[str]:
              "block would do to the count and to the known records, and `ablation` what each searched block costs. "
              "A one-block search with a large result and an untested, reliably named concept is a structural finding; "
              "so is a block AND-ed although its measurement shows known records lost.", ""]
+    if evaluation.get("path_impact"):
+        rows += ["Check which eligible descriptions fail every path, whether limits apply to the union, "
+                 "and whether any lost known paper was overlooked because another was gained. "
+                 "A workload target alone cannot justify exclusions.", ""]
     return rows
+
+
+def _workload_section(evaluation: dict) -> list[str]:
+    lines = []
+    if budget := evaluation.get("screening_budget"):
+        lines += [f"Team screening target {budget['target']:,} PubMed records. "
+                  f"The search exceeds it by {budget['over_by']:,}." if budget["over_by"] else
+                  f"The search is within the team screening target of {budget['target']:,} PubMed records.", ""]
+    if impact := evaluation.get("path_impact"):
+        lines += ["### Alternative search paths", "", impact["reading"], ""]
+        if impact.get("paths"):
+            lines += ["| Path | Retrieved | Unique | Known PMIDs unique to this path |", "|---|---:|---:|---|"]
+            for row in impact["paths"]:
+                known = (", ".join(row["known_only_here"]) or "none") if "known_only_here" in row else "unmeasured"
+                lines.append(f"| `{row['expression']}` | {row['count']:,} | {row['unique']:,} | {known} |")
+            lines += ["", f"Records in more than one path · {impact['shared']:,}. All counts include limits.", ""]
+    return lines
+
+
+def _comparison_history(ws: Workspace, *, current_input: str | None = None) -> list[str]:
+    lines = []
+    # A comparison may be requested on a later attempt of an unchanged strategy.
+    # Keep the latest successful measurement of each pair in its own historical context.
+    comparisons = {}
+    for attempt in ws.attempts():
+        ev = attempt["evaluation"]
+        compared = ev.get("comparison")
+        if current_input and ev.get("input_sha256") != current_input:
+            continue
+        if compared and not compared.get("error") and measured(ev):
+            comparisons[ev["version"], compared["version"]] = ev
+    for (current, original), ev in comparisons.items():
+        compared = ev["comparison"]
+        added, removed = compared["added"], compared["removed"]
+        lines += ["", f"Comparison of v{current} with v{original} on {ev['run_date']} "
+                  f"(PubMed cutoff {ev.get('as_of') or 'none'}). "
+                  f"Records added · {added['count']:,}. Removed · {removed['count']:,}. "
+                  f"Across both searches · {compared['union']:,}."]
+        if by_set := compared.get("known_by_set"):
+            lines += ["", "| Set at comparison | Available | Before | After | Lost | Gained |",
+                      "|---|---:|---:|---:|---:|---:|"]
+            for name, counts in by_set.items():
+                lines.append(f"| {name} | {counts['available']} | {counts['before']} | {counts['after']} | "
+                             f"{counts['lost']} | {counts['gained']} |")
+            lines.append("")
+        if "known" in added:
+            lines.append(f"Known PMIDs added at that time · {', '.join(added['known']) or 'none'}. "
+                         f"Removed · {', '.join(removed['known']) or 'none'}.")
+        if compared.get("reading"):
+            lines.append(compared["reading"])
+    return lines + [""] if lines else []
 
 
 def _optional_table(evaluation: dict) -> list[str]:
@@ -228,6 +287,12 @@ def _citation_section(evaluation: dict) -> list[str]:
                      f"{row['seed_records']} | {row['candidates'] if row['candidates'] is not None else 'n/a'} | {row['shown']} | "
                      f"{row['screened_in']} |")
     for row in rows:
+        if supplement := row.get("outside_strategy"):
+            coverage = "all candidates shown" if supplement["complete"] else "partial list"
+            lines += ["", f"Batch {row['batch']} checked Similar Articles outside v{supplement['version']} and "
+                      f"the known sets. Excluded {supplement['already_retrieved']:,} matches to the search. "
+                      f"Screening decisions recorded for {row['screened']:,} of {row['shown']:,} shown ({coverage}). "
+                      "These candidates do not increase Boolean recall."]
         if capped := row.get("truncated"):
             lines += ["", f"Batch {row['batch']} retained {sum(c['kept'] for c in capped):,} of "
                       f"{sum(c['available'] for c in capped):,} links across capped lists before deduplication and exclusions."]
@@ -449,7 +514,9 @@ def critic_packet(ws: Workspace) -> Path:
              "Phrase warnings require clause-specific interpretation review. ~0 allows any order; no wildcards in proximity. "
              "Prefer explicit tested expressions; do not delete terms merely because seeds are already covered. "
              "A retained warning needs a reason and evidence. Rewrites/removals require another complete evaluation.", "",
-             *_scope_section(evaluation), *_line_table(evaluation), "", "## Complete evidence", "", "```json", json.dumps(evaluation, indent=2, ensure_ascii=False),
+             *_scope_section(evaluation), *_workload_section(evaluation),
+             *_comparison_history(ws, current_input=evaluation["input_sha256"]),
+             *_line_table(evaluation), "", "## Complete evidence", "", "```json", json.dumps(evaluation, indent=2, ensure_ascii=False),
              "```", "", "## Earlier critic rounds", "", "```json", json.dumps(rounds, indent=2, ensure_ascii=False), "```", "",
              "## Response JSON", "", "```json", json.dumps(template, indent=2, ensure_ascii=False), "```"]
     path = ws.root / "critic" / f"packet-{number}.md"
@@ -684,6 +751,7 @@ def _audit(ws: Workspace, evaluation: dict, rounds: list[dict], overridden: list
         lines += ["### Leave-one-block-out", "", "| Block dropped | Records | Known records gained |", "|---|---:|---:|"]
         lines += [f"| {a['drop']} | {a['count']:,} | {a['known_gained']} |" for a in evaluation["ablation"]]
         lines.append("")
+    lines += _workload_section(evaluation)
     lines += _optional_table(evaluation)
     lines += ["## Development history", "", "| Version | Records | Change | Known lost | Note |", "|---:|---:|---|---|---|"]
     for entry in versions:
@@ -697,6 +765,7 @@ def _audit(ws: Workspace, evaluation: dict, rounds: list[dict], overridden: list
         ) or ("initial" if entry["version"] == 1 else "limits/combination")
         lost = ", ".join(diff.get("known_lost", [])) or "none"
         lines.append(f"| {entry['version']} | {entry['evaluation'].get('count', 0):,} | {changes} | {lost} | {entry.get('note', '')} |")
+    lines += _comparison_history(ws)
     lines += ["", "## Internal critic (PRESS-informed, not PRESS peer review)", ""]
     if rounds:
         for r in rounds:

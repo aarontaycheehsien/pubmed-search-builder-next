@@ -97,7 +97,10 @@ def review_fingerprint(evaluation: dict) -> str:
     """Counts and clocks may change; query interpretation and known hits may not."""
     authorities = [{k: v for k, v in row.items() if k != "checked_at"}
                    for row in evaluation.get("vocabulary", [])]
-    return digest({"inputs": digest(review_inputs(evaluation.get("inputs") or {})), "query": evaluation.get("query"),
+    path_evidence = {}
+    if paths := evaluation.get("path_impact"):
+        path_evidence["path_hits"] = [(p["expression"], p.get("known")) for p in paths.get("paths", [])]
+    return digest({**path_evidence, "inputs": digest(review_inputs(evaluation.get("inputs") or {})), "query": evaluation.get("query"),
                    "issues": sorted(i["id"] for i in evaluation["validation"]["issues"]),
                    "translations": [(x.get("query"), x.get("translation")) for x in evaluation.get("lines", [])],
                    "translation": evaluation.get("translation"), "vocabulary": stable(authorities),

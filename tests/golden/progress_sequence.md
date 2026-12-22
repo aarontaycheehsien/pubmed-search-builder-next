@@ -4,6 +4,7 @@ To build the search I need:
 2. Known relevant articles (PMIDs, DOIs or PMCIDs), if you have any (optional)
 3. Depth: quick, standard (default) or thorough
 4. Required limits, such as study designs (for example randomised trials only), dates or languages, if any
+5. Approximate number of PubMed records your team can screen (optional, a planning target)
 Reply "proceed" to use the defaults for anything you leave out.
 
 ---
