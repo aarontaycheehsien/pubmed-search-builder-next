@@ -103,6 +103,8 @@ A topic in no split cannot be run: assign it to dev or freeze it first.
   the harness commit, and the driver version. `report` shows only the latest version of each
   skill and driver (`--all-versions` for all), and a paired table of two sources (`--pair A B`,
   default ours against lean-optimal): recall win/tie/loss per topic and the ratio of result counts.
+- **Frontier** (same `--pair`): A against B on recall and results together, so that a recall
+  gain bought with more results cannot read as an improvement. See below.
 - **Status**: `ok`, `leakage`, `no-delivery`, `timeout` or `infra`. An infra failure (non-zero exit
   within a minute, or a quota/rate-limit message, with nothing delivered) is not counted as an
   attempt; `generate --retry-infra N --retry-wait S` retries it.
@@ -125,3 +127,36 @@ Gold sets are small (6-116 records), so one missed record can move recall by sev
 agent runs vary. Compare sources with several runs per topic and look at per-topic wins and
 losses rather than one mean. A component earns its place in the skill only when it improves
 recall or workload across topics at an acceptable cost.
+
+## The frontier comparison
+
+The paired table's recall win/tie/loss looks at one axis. A Boolean strategy can almost always
+gain recall by returning more records, so a "win" there may only be a move along the same
+recall-workload curve. The frontier table judges both axes at once.
+
+- **Is a difference real?** For each axis it asks whether the two sources' run ranges overlap.
+  A difference counts only when every run of one side is above every run of the other (and, for
+  recall, the means differ by at least the tie threshold). With three runs a side that is what an
+  exact one-sided Mann-Whitney test needs to reach p = 0.05, so it is the least a difference must
+  clear before it is more than run-to-run variation. Anything else shows as ≈.
+- **Verdict.** *A better* means A is at least as good on both axes and clearly better on one
+  (more recall, or fewer results); *B better* is the reverse. Clearly more recall for clearly
+  more results is a *trade-off*, and so is clearly fewer results for clearly less recall. Neither
+  is an improvement. *Within spread* means neither axis separates.
+- **Marginal cost.** Δresults / Δgold is the difference in mean results divided by the
+  difference in mean gold records retrieved: the extra records screened for each extra gold
+  record (or, when A is smaller, records saved per gold record lost). It is set beside B's own
+  NNR, and ▲ marks a marginal cost above it, meaning A's extra gold came at a worse rate than B's
+  average. That is the usual shape of widening an unranked set. A marginal cost below B's NNR is
+  the same as A having the lower NNR overall, and so a higher expected recall if a screener
+  could read only B's number of records, chosen at random from A's set. It shows n/a when the
+  mean gold retrieved is equal or the two differences point in opposite directions (the verdict
+  then says which side is ahead).
+
+Why not recall at a fixed budget: strategies are unranked sets, so there is no rank cutoff to
+cut at. Randomly sampling a larger set down to the smaller one's size gives an expected recall,
+but that reduces to comparing NNR, which the marginal cost already shows, and real screening
+with a ranker would do better than random order. The verdict uses only stored scorecards
+(recall, count, gold retrieved and NNR), so it reads nothing a held-out card does not already
+keep.
+

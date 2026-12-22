@@ -390,6 +390,104 @@ def paired_table(groups: dict[tuple, list[dict]], a: str, b: str) -> list[str]:
     return lines
 
 
+def separated(a: list, b: list, *, min_gap: float = 0.0) -> int:
+    """+1 if every value of ``a`` is above every value of ``b`` (and the means differ by at least
+    ``min_gap``), -1 for the reverse, 0 when the two run ranges overlap.
+
+    With three runs a side, non-overlapping ranges are what an exact one-sided Mann-Whitney test
+    needs to reach p = 0.05 (1 of the 20 orderings), so this is the least a difference must clear
+    before it counts as more than run-to-run variation.
+    """
+    a, b = [v for v in a if v is not None], [v for v in b if v is not None]
+    if not a or not b:
+        return 0
+    gap = statistics.mean(a) - statistics.mean(b)
+    if min(a) > max(b) and gap >= min_gap:
+        return 1
+    if max(a) < min(b) and -gap >= min_gap:
+        return -1
+    return 0
+
+
+def frontier_verdict(recall: int, results: int) -> str:
+    """Where A sits against B on the recall-results plane, from the two separated() calls.
+
+    More recall is better and fewer results is better, so A is better only if it is at least as
+    good on both axes and clearly better on one; a gain on one axis paid for on the other is a
+    trade-off, which a better frontier must not be confused with.
+    """
+    if recall == 0 and results == 0:
+        return "within spread"
+    if recall >= 0 and results <= 0:
+        return "A better"
+    if recall <= 0 and results >= 0:
+        return "B better"
+    return "trade-off: A more recall, more results" if recall > 0 else "trade-off: A fewer results, less recall"
+
+
+def retrieved_of(card: dict) -> float | None:
+    if card.get("retrieved") is not None:
+        return card["retrieved"]
+    if card.get("recall_percent") is not None and card.get("gold_reachable"):
+        return card["recall_percent"] * card["gold_reachable"] / 100
+    return None
+
+
+def frontier_table(groups: dict[tuple, list[dict]], a: str, b: str) -> list[str]:
+    """Judge A against B on recall and results together, so a move along the trade-off curve
+    cannot read as an improvement.
+
+    Per topic: whether A's recall and result count differ from B's beyond run-to-run spread, the
+    verdict that follows, and the marginal cost of A's difference: extra results per extra gold
+    record retrieved (results saved per gold record lost when A is smaller). Beside it is B's own
+    NNR. A marginal cost above B's NNR means A's extra records came at a worse rate than B's
+    average, which is what widening an unranked Boolean set usually costs.
+    """
+    ok: dict[tuple, list[dict]] = {}
+    for (topic, source, condition, driver, _), group in groups.items():
+        if source in (a, b):
+            ok.setdefault((driver, condition, topic, source), []).extend(
+                c for c in group if harness.run_status(c) == "ok")
+    word = {1: "higher", 0: "≈", -1: "lower"}
+    lines = []
+    for driver, condition in sorted({(d, c) for d, c, _, _ in ok}):
+        paired = sorted({t for d, c, t, _ in ok if (d, c) == (driver, condition)
+                         and ok.get((d, c, t, a)) and ok.get((d, c, t, b))})
+        if not paired:
+            continue
+        tally: dict[str, int] = {}
+        dearer = 0
+        rows = []
+        for topic in paired:
+            ca, cb = ok[(driver, condition, topic, a)], ok[(driver, condition, topic, b)]
+            recall = separated([c["recall_percent"] for c in ca], [c["recall_percent"] for c in cb], min_gap=TIE_POINTS)
+            results = separated([c.get("count") for c in ca], [c.get("count") for c in cb])
+            verdict = frontier_verdict(recall, results)
+            tally[verdict] = tally.get(verdict, 0) + 1
+            na, nb = mean_of([c.get("count") for c in ca]), mean_of([c.get("count") for c in cb])
+            ga, gb = mean_of([retrieved_of(c) for c in ca]), mean_of([retrieved_of(c) for c in cb])
+            nnr_b = mean_of([c.get("nnr") for c in cb])
+            marginal = "n/a"
+            if None not in (na, nb, ga, gb) and abs(ga - gb) > 1e-9 and (na - nb) * (ga - gb) > 0:
+                cost = (na - nb) / (ga - gb)
+                marginal = f"{round(cost):,}"
+                if nnr_b and cost > nnr_b:
+                    marginal += " ▲"
+                    dearer += 1
+            thin = len(ca) < MIN_RUNS or len(cb) < MIN_RUNS
+            rows.append(f"| {topic[:40]} | {word[recall]} | {word[results]} | {verdict} | {marginal} "
+                        f"| {round(nnr_b, 1) if nnr_b is not None else 'n/a'} | {len(ca)}/{len(cb)}{' †' if thin else ''} |")
+        order = ("A better", "B better", "trade-off: A more recall, more results",
+                 "trade-off: A fewer results, less recall", "within spread")
+        summary = ", ".join(f"{tally[v]} {v}" for v in order if tally.get(v))
+        lines += [f"**Frontier, A = {a} vs B = {b}** ({driver or 'no driver'}, {condition}): {summary}; "
+                  f"{dearer} topic(s) where A's marginal results per gold record exceed B's NNR (▲).",
+                  "",
+                  "| Topic | Recall A vs B | Results A vs B | Frontier | Δresults / Δgold | NNR B | Runs A/B |",
+                  "|---|---|---|---|---:|---:|---:|", *rows, ""]
+    return lines
+
+
 def cmd_report(args) -> int:
     cards = [json.loads(p.read_text(encoding="utf-8")) for p in sorted(harness.RESULTS.glob("*/*.json"))]
     splits = harness.load_splits()
@@ -417,6 +515,13 @@ def cmd_report(args) -> int:
         + " Runs is ok/attempted; infrastructure failures (quota, rate limits) are not attempts."
         + f" † fewer than {MIN_RUNS} ok runs. ⚠ result counts differ by more than {WORKLOAD_FLAG:g}×.",
         "",
+        "The frontier table judges A against B on recall and results together. A difference counts only "
+        "when the two sources' run ranges do not overlap (≈ otherwise; recall must also differ by at least "
+        f"{TIE_POINTS:g} points). A is better only if it is at least as good on both and clearly better on one; "
+        "gaining recall by returning clearly more results is a trade-off, not a win. Δresults / Δgold is the "
+        "difference in mean results per gold record of difference in mean retrieved; ▲ marks a cost above "
+        "B's own NNR, meaning A's extra records came at a worse rate than B's average.",
+        "",
     ]
     sections = (
         ("dev", "Development topics", "Skill changes may be motivated only by these topics."),
@@ -429,7 +534,8 @@ def cmd_report(args) -> int:
     for split, title, note in sections:
         groups = by_split.get(split)
         if groups:
-            lines += [f"## {title}", "", note, "", *paired_table(groups, *args.pair), *results_table(groups), ""]
+            lines += [f"## {title}", "", note, "", *paired_table(groups, *args.pair), *frontier_table(groups, *args.pair),
+                      *results_table(groups), ""]
     if splits["retired"]:
         lines += ["## Retired topics", "", *[f"- {t}: {why}" for t, why in sorted(splits["retired"].items())], ""]
     path = harness.EVALS / "RESULTS.md"
