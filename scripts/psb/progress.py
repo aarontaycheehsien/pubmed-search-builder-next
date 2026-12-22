@@ -668,6 +668,23 @@ def _eval_lines(evaluation: dict, note: str) -> list[str]:
                 changes.append(f"{block} +{len(change.get('terms_added', []))}/-{len(change.get('terms_removed', []))} terms")
         lines.append(f"- Strategy changes: {'; '.join(changes) or 'none'}")
     lines += _optional_lines(evaluation)
+    if budget := evaluation.get("screening_budget"):
+        lines.append(f"- Team screening target: {_n(budget['target'])} · {_n(budget['over_by'])} above target")
+    if impact := evaluation.get("path_impact"):
+        if impact.get("error"):
+            lines.append("- Search paths: contributions unavailable")
+        for row in impact.get("paths", []):
+            known = _pmids(row["known_only_here"]) if "known_only_here" in row else "not measured"
+            lines.append(f"- {code(row['expression'])} · {_n(row['unique'])} unique records · unique known PMIDs: {known}")
+    if comparison := evaluation.get("comparison"):
+        if comparison.get("error"):
+            lines.append(f"- Comparison with v{comparison['version']} unavailable")
+        else:
+            lines.append(f"- Compared with v{comparison['version']}: {_n(comparison['added']['count'])} added · "
+                         f"{_n(comparison['removed']['count'])} removed · {_n(comparison['union'])} in either search")
+            if "known" in comparison["removed"]:
+                lines.append(f"- Known PMIDs removed vs v{comparison['version']} · {_pmids(comparison['removed']['known'])} "
+                             f"· added · {_pmids(comparison['added']['known'])}")
     impact = evaluation.get("term_impact") or {}
     top = [row for row in impact.get("terms") or [] if row.get("records_only_here") and not row.get("known_only_here")][:3]
     if evaluation.get("large_result") and not evaluation["large_result"].get("term_impact_measured"):
@@ -869,6 +886,8 @@ def _stage_intake(ws, data):
         f"Question: {clean(protocol.get('question'), 300)}",
         f"- Depth: {protocol.get('depth') or 'standard'}",
         f"- Required limits: {'; '.join(_limit_text(l) for l in limits) if limits else 'none'}",
+        *([f"- Team screening target: {_n(protocol['screening_budget'])} PubMed records"]
+          if protocol.get("screening_budget") else []),
         f"- Known articles recorded: {_plural(len(seeds), 'seed PMID') if seeds else 'none yet (added in Step 3)'}",
         f"- Assumptions and notes: {clean(protocol.get('notes'), 300) or 'none'}",
         f"- Workspace: {ws.root}",
