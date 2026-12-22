@@ -250,6 +250,8 @@ python scripts/psb.py --workspace runs/demo report
 | `set add/remove/split/list` | Manage known-record sets. |
 | `lint` | Run offline syntax and design checks. |
 | `eval` | Measure counts, known-record recall, failing blocks, ablation, what AND-ing each optional block would save and lose, and changes since the previous version. |
+| `eval --compare-version N` | Replay an earlier strategy against the current known records and cutoff. Show records added and removed separately. |
+| `audit-plan` | Calculate the sample size for a single random audit of deferred records. |
 | `terms rank`, `terms miss` | Inspect candidate vocabulary, and for each missed record the likeliest reason each failing block missed it. |
 | `critic packet`, `critic check`, `critic override` | Generate and validate PRESS-structured critique rounds. |
 | `report` | Perform final live validation and generate the protected query and audit. |
@@ -267,6 +269,48 @@ Split development records before mining terms. `set split` requires a new destin
 For PubMed reference lists, check `truncated` in the `neighbors` output before interpreting
 the candidate count. See [known records](references/known-records.md) for the two limits
 and how to keep validation records independent.
+
+## Measuring screening workload
+
+Set `screening_budget` in `protocol.json` to a positive integer if you know how many
+PubMed records the team can screen. Leave it unset or `null` otherwise. The target
+flags a large result for review. It never limits retrieval or changes the query.
+
+To compare a revision with a previously measured version, use its version number.
+For example, to compare the current draft with version 1, run
+
+```bash
+python scripts/psb.py --workspace runs/demo eval --compare-version 1 --brief
+```
+
+- Check `comparison.removed` and `comparison.added` separately. Equal totals can
+  hide the loss of a known paper. Both queries use the current PubMed Entry Date
+  cutoff and known sets. Each keeps its own search limits. Inspect the IDs and
+  `comparison.known_by_set` before accepting a change.
+- For a strategy that already uses an outer OR in `combine`, `path_impact` reports
+  the records and known PMIDs unique to each path. A path with no unique known
+  papers may still retrieve other eligible studies. Retry any failed measurement.
+- To inspect either difference, pass its `sample_file` to
+  `psb sample --purpose noise-check --file <sample_file> --random`. Noise checks
+  withhold validation and benchmark records. A page at a random offset cannot
+  serve as a probability sample of the full pool.
+
+### Planning a single audit of deferred records
+
+If the review protocol allows it, freeze the complete deduplicated remaining pool
+and choose a target for recall within the retrieved records before sampling.
+
+```bash
+python scripts/psb.py audit-plan --remaining 10000 --found 50 --target 95
+```
+
+With 50 confirmed eligible records already found, three more would put recall
+below 95%. A simple random sample of 6,316 from the remaining 10,000 has at most a
+5% chance of missing all three. Draw once, uniformly without replacement, from the
+full export, including records beyond PubMed's first 9,999. Adjudicate every sampled
+record. Any eligible or unresolved record fails the zero-hit test. Do not repeat
+the test to obtain a pass. The command calculates sample size only. It cannot
+detect papers outside the search or authorize stopping screening.
 
 ## Tests
 

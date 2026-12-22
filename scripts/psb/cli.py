@@ -9,7 +9,7 @@ import random
 import sys
 from pathlib import Path
 
-from . import config, deliver, discover, mesh, progress, terms, validation
+from . import config, deliver, discover, mesh, progress, terms, validation, workload
 from .evaluate import compare, evaluate
 from .ncbi import LINKNAMES, NcbiError, PubMed
 from .openalex import OpenAlexError
@@ -183,11 +183,19 @@ def cmd_sample(args) -> dict:
         return body
     start = random.Random(args.seed).randrange(max(1, min(total, 9999) - args.n + 1)) if args.random else 0
     pmids = ws.pubmed.search(query, retmax=args.n, retstart=start)["pmids"]
+    withheld = 0
+    if args.purpose == "noise-check":
+        # Sampling a difference must not expose a benchmark miss for term mining.
+        held = ws.held_out_pmids()
+        withheld = len(held.intersection(pmids))
+        pmids = [p for p in pmids if p not in held]
     records = ws.ensure_records(pmids)
     body = {
         "ok": True, "count": total, "retstart": start,
         "records": [{"pmid": p, "year": r.get("year"), "title": r.get("title")} for p, r in records.items()],
     }
+    if withheld:
+        body["withheld"] = withheld
     if args.purpose == "prior-reviews":
         # PubMed holds a reference list mostly for records that are also in PMC.
         for row in body["records"]:
@@ -382,7 +390,8 @@ def _eval_signature(evaluation: dict) -> tuple:
 
 def cmd_eval(args) -> dict:
     ws = workspace(args)
-    evaluation = evaluate(ws, term_counts=not args.no_term_counts, term_impact=getattr(args, "term_impact", False))
+    evaluation = evaluate(ws, term_counts=not args.no_term_counts, term_impact=getattr(args, "term_impact", False),
+                          compare_version=getattr(args, "compare_version", None))
     deliver.record_evaluation(ws, evaluation, note=args.note)
     attempt = ws.save_attempt(evaluation)
     output = dict(evaluation, attempt_id=attempt["attempt_id"])
@@ -634,11 +643,19 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("eval", help="count, recall, misses, ablation, and change since last version")
     p.add_argument("--note", default="", help="why this version changed")
     p.add_argument("--no-term-counts", action="store_true")
+    p.add_argument("--compare-version", type=int, metavar="N",
+                   help="replay version N and measure additions and removals under the current cutoff")
     p.add_argument("--brief", action="store_true",
                    help="omit per-line counts, translations, the MeSH check and the inputs (all kept in the saved attempt)")
     p.add_argument("--term-impact", action="store_true",
                    help="also measure the records and known records each term alone adds (two requests per term)")
     p.set_defaults(func=cmd_eval)
+
+    p = sub.add_parser("audit-plan", help="size a single random zero-hit check of an unscreened pool")
+    p.add_argument("--remaining", type=int, required=True)
+    p.add_argument("--found", type=int, required=True, help="confirmed eligible records already screened")
+    p.add_argument("--target", type=int, required=True, help="target within-pool recall in percent")
+    p.set_defaults(func=lambda args: workload.zero_hit_plan(args.remaining, args.found, args.target))
 
     p = sub.add_parser("terms", help="term mining")
     tsub = p.add_subparsers(dest="terms_command", required=True)

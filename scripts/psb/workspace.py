@@ -48,6 +48,7 @@ PROTOCOL_TEMPLATE = {
     "limits": [],
     "as_of": None,
     "depth": "standard",
+    "screening_budget": None,
     "scope_confirmed": False,
     "notes": "",
 }
@@ -213,6 +214,9 @@ class Workspace:
         data = read_json(self.root / MARKER)
         if not isinstance(data, dict):
             raise WorkspaceError("protocol.json must be an object")
+        budget = data.get("screening_budget")
+        if budget is not None and (type(budget) is not int or budget < 1):
+            raise WorkspaceError("protocol.screening_budget must be a positive integer or null")
         return data
 
     def strategy_text(self) -> str:
@@ -335,13 +339,16 @@ class Workspace:
         self.log({"type": "set", "name": name, "role": data["role"], "size": len(remaining)})
         self.log({"type": "set", "name": into, "role": "validation", "size": len(held)})
 
+    def held_out_pmids(self) -> set[str]:
+        return {p for d in self.sets().values() if d.get("role") not in MINING_ROLES for p in d["pmids"]}
+
     def mining_pmids(self, names: list[str] | None = None, *, allow_held_out: bool = False) -> list[str]:
         """A named development set must respect holdouts in every other set too."""
         sets = self.sets()
         for name in names or []:
             if name not in sets:
                 raise WorkspaceError(f"no set named {name!r}")
-        held = {p for d in sets.values() if d.get("role") not in MINING_ROLES for p in d["pmids"]}
+        held = self.held_out_pmids()
         chosen = set()
         for name, data in sets.items():
             if names and name not in names:
