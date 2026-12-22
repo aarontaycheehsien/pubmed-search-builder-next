@@ -35,8 +35,10 @@ def paths(combine: str | None) -> list[str]:
 
 
 def _checked_count(response: dict) -> int:
+    # Search responses and the evaluated strategy store the same diagnostics under different keys.
+    issues = response["translation_issues"] if "translation_issues" in response else response["issues"]
     if (response["count"] and not response.get("translation", "").strip()) or any(
-            validation.identify(i)["blocking"] for i in response["issues"]):
+            validation.identify(i)["blocking"] for i in issues):
         raise NcbiError("PubMed could not verify a diagnostic query. Inspect its translation before comparing.")
     return response["count"]
 
@@ -65,7 +67,7 @@ def path_impact(ws: Workspace, strategy: Strategy, result: dict, search, known_h
     expressions = paths(strategy.combine)
     if not expressions:
         return
-    total = result["count"]
+    total = _checked_count(result)
     sets = result["inputs"]["sets"]
 
     @cache
@@ -120,8 +122,8 @@ def compare_version(ws: Workspace, result: dict, baseline: Strategy, version: in
     original = full_query(baseline)
     revised = full_query(Strategy.from_dict(result["inputs"]["strategy"]))
     old = effective_query(original, pm.as_of)
+    after = _checked_count(result)
     before = _checked_count(pm.search(old, dated=False))
-    after = result["count"]
     sets = result["inputs"]["sets"]
     present = set(result.get("known_in_pubmed", []))
     old_hits = pm.among(old, present) if present else set()

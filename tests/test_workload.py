@@ -32,6 +32,29 @@ def test_no_invented_paths_or_operator_precedence(combine):
     assert workload.paths(combine) == []
 
 
+def test_default_and_search_is_identical_with_or_without_a_budget(make_ws):
+    ws, pm = make_ws(ATOMS)
+    draft(ws, "ab", None)
+    ws.save_set("seeds", "seed", ["1", "2", "3"])
+    legacy = ws.protocol()
+    legacy.pop("screening_budget", None)
+    write_json(ws.root / "protocol.json", legacy)
+    original = evaluate(ws)
+    queries = list(pm.queries)
+    assert original["query"] == "(alpha[tiab]) AND (beta[tiab])"
+    assert original["count"] == 2 and original["retrieved_known"] == ["2", "3"]
+    assert "screening_budget" not in original and "large_result" not in original
+    pm.queries.clear()
+    write_json(ws.root / "protocol.json", dict(legacy, screening_budget=1))
+    limited = evaluate(ws)
+    assert limited["screening_budget"] == {"target": 1, "over_by": 1}
+    assert limited["large_result"]["threshold"] == 1
+    assert not {"comparison", "path_impact"} & limited.keys()
+    assert pm.queries == queries
+    for key in ("query", "count", "retrieved_known", "sets", "misses", "ablation"):
+        assert limited[key] == original[key]
+
+
 def test_exact_path_hits_limits_overlapping_sets_and_live_report(make_ws):
     ws, _ = make_ws(ATOMS)
     draft(ws, combine="(((a AND c) OR (b AND d)))", limits=[LIMIT])
@@ -118,6 +141,26 @@ def test_unavailable_path_is_not_reported_as_zero(make_ws, monkeypatch):
     result = evaluate(ws)
     assert result["ok"] and result["count"] == 4
     assert result["path_impact"]["error"] == "busy" and "paths" not in result["path_impact"]
+
+
+def test_blocking_translation_cannot_support_a_comparison(make_ws, monkeypatch):
+    ws, pm = make_ws(ATOMS)
+    draft(ws, "a", None)
+    snapshot(ws)
+    draft(ws, "ab", "a OR b")
+    search = pm.search
+
+    def dropped_term(query, **kwargs):
+        response = search(query, **kwargs)
+        if " OR " in query:
+            response["issues"] = [{"code": "truncation_dropped", "severity": "warning"}]
+        return response
+
+    monkeypatch.setattr(pm, "search", dropped_term)
+    result = evaluate(ws, compare_version=1)
+    assert not result["ok"]
+    assert "error" in result["comparison"] and "removed" not in result["comparison"]
+    assert "error" in result["path_impact"] and "paths" not in result["path_impact"]
 
 
 def test_cross_version_replay_rechecks_current_sets_and_samples_both_directions(make_ws, monkeypatch, capsys):
