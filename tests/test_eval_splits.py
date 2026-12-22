@@ -158,6 +158,58 @@ def test_report_shows_latest_version_pairs_topics_and_discounts_infra(evals_dir)
     assert "| T1 | generated:ours (codex) | noseed | legacy | 1/1 † | 50.0 |" in (evals_dir / "RESULTS.md").read_text(encoding="utf-8")
 
 
+@pytest.mark.parametrize("a, b, gap, expected", [
+    ([90, 95, 100], [70, 75, 80], 0, 1),
+    ([70, 75, 80], [90, 95, 100], 0, -1),
+    ([80, 90, 100], [70, 80, 85], 0, 0),       # ranges touch at 80: within run-to-run spread
+    ([80.02], [80.0], 0.05, 0),                # separated, but below the tie threshold
+    ([500, None], [100], 0, 1),                # missing values are ignored
+    ([], [100], 0, 0),
+])
+def test_separated_needs_non_overlapping_run_ranges(a, b, gap, expected):
+    assert run.separated(a, b, min_gap=gap) == expected
+
+
+@pytest.mark.parametrize("recall, results, expected", [
+    (0, 0, "within spread"),
+    (1, 0, "A better"), (0, -1, "A better"), (1, -1, "A better"),
+    (-1, 0, "B better"), (0, 1, "B better"), (-1, 1, "B better"),
+    (1, 1, "trade-off: A more recall, more results"),
+    (-1, -1, "trade-off: A fewer results, less recall"),
+])
+def test_frontier_verdict_never_counts_a_trade_off_as_a_win(recall, results, expected):
+    assert run.frontier_verdict(recall, results) == expected
+
+
+def test_report_frontier_separates_trade_offs_from_wins(evals_dir):
+    harness.SPLITS.write_text(json.dumps({"dev": ["T1", "T2", "T3"], "heldout": {}, "retired": {}}), encoding="utf-8")
+
+    def runs(topic, source, points, gold=10):
+        return [{**card(topic, source, recall, count, f"2026020{i}T000000Z", version="a" if source.endswith("ours") else "b"),
+                 "gold_reachable": gold, "retrieved": recall * gold / 100, "nnr": count / (recall * gold / 100)}
+                for i, (recall, count) in enumerate(points, start=1)]
+
+    write_cards([
+        # T1: A buys 30 points of recall (3 gold records) with 3,000 more results: a trade-off.
+        *runs("T1", "generated:ours", [(90, 4000), (90, 4100), (90, 3900)]),
+        *runs("T1", "generated:lean-optimal", [(60, 1000), (60, 1100), (60, 900)]),
+        # T2: same recall, clearly fewer results: A is better.
+        *runs("T2", "generated:ours", [(80, 500), (80, 550), (80, 600)]),
+        *runs("T2", "generated:lean-optimal", [(80, 900), (80, 950), (80, 1000)]),
+        # T3: A's mean recall is higher, but the run ranges overlap on both axes.
+        *runs("T3", "generated:ours", [(50, 800), (90, 1200), (70, 1000)]),
+        *runs("T3", "generated:lean-optimal", [(60, 900), (60, 1000), (60, 1100)]),
+    ])
+    run.cmd_report(argparse.Namespace(all_versions=False, pair=["generated:ours", "generated:lean-optimal"]))
+    text = (evals_dir / "RESULTS.md").read_text(encoding="utf-8")
+    assert "2 win, 1 tie, 0 loss on recall" in text  # the recall-only tally still counts T1 and T3 as wins
+    assert ("1 A better, 1 trade-off: A more recall, more results, 1 within spread; "
+            "1 topic(s) where A's marginal results per gold record exceed B's NNR") in text
+    assert "| T1 | higher | higher | trade-off: A more recall, more results | 1,000 ▲ | 166.7 | 3/3 |" in text
+    assert "| T2 | ≈ | lower | A better | n/a | 118.8 | 3/3 |" in text
+    assert "| T3 | ≈ | ≈ | within spread | n/a | 166.7 | 3/3 |" in text
+
+
 @pytest.mark.parametrize("card, errors, low_disk, expected", [
     ({"run": {"returncode": 0, "seconds": 3654},
       "final_message": "The required internal critique could not be completed after the disk filled."}, "", False, "infra"),
