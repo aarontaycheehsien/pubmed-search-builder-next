@@ -146,7 +146,8 @@ recall-workload curve. The frontier table judges both axes at once.
 - **Marginal cost.** Δresults / Δgold is the difference in mean results divided by the
   difference in mean gold records retrieved: the extra records screened for each extra gold
   record (or, when A is smaller, records saved per gold record lost). It is set beside B's own
-  NNR, and ▲ marks a marginal cost above it, meaning A's extra gold came at a worse rate than B's
+  NNR, taken as B's mean results over its mean gold retrieved (not the mean of per-run NNRs, so
+  both sides are aggregated the same way), and ▲ marks a marginal cost above it, meaning A's extra gold came at a worse rate than B's
   average. That is the usual shape of widening an unranked set. A marginal cost below B's NNR is
   the same as A having the lower NNR overall, and so a higher expected recall if a screener
   could read only B's number of records, chosen at random from A's set. It shows n/a when the

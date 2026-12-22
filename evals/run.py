@@ -466,7 +466,9 @@ def frontier_table(groups: dict[tuple, list[dict]], a: str, b: str) -> list[str]
             tally[verdict] = tally.get(verdict, 0) + 1
             na, nb = mean_of([c.get("count") for c in ca]), mean_of([c.get("count") for c in cb])
             ga, gb = mean_of([retrieved_of(c) for c in ca]), mean_of([retrieved_of(c) for c in cb])
-            nnr_b = mean_of([c.get("nnr") for c in cb])
+            # B's rate as mean results over mean gold, the same aggregation as the marginal cost: then a
+            # marginal cost above it means A has the higher NNR of means, i.e. lower recall at B's budget.
+            nnr_b = nb / gb if nb is not None and gb else None
             marginal = "n/a"
             if None not in (na, nb, ga, gb) and abs(ga - gb) > 1e-9 and (na - nb) * (ga - gb) > 0:
                 cost = (na - nb) / (ga - gb)

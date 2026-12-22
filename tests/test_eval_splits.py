@@ -210,6 +210,21 @@ def test_report_frontier_separates_trade_offs_from_wins(evals_dir):
     assert "| T3 | ≈ | ≈ | within spread | n/a | 166.7 | 3/3 |" in text
 
 
+def test_frontier_marginal_cost_uses_bs_ratio_of_means(evals_dir):
+    """B's runs retrieve 1, 10 and 10 gold at 100 results each: the mean of per-run NNRs is 40, but
+    B's aggregate rate is 300/21 = 14.3. A's marginal cost (100/3 = 33.3) is above that, so it is flagged."""
+    harness.SPLITS.write_text(json.dumps({"dev": ["T1"], "heldout": {}, "retired": {}}), encoding="utf-8")
+    cards = []
+    for i, gold in enumerate((1, 10, 10), start=1):
+        cards.append({**card("T1", "generated:lean-optimal", gold * 10.0, 100, f"2026010{i}T000000Z", version="b"),
+                      "gold_reachable": 100, "retrieved": gold, "nnr": 100 / gold})
+        cards.append({**card("T1", "generated:ours", 10.0, 200, f"2026020{i}T000000Z", version="a"),
+                      "gold_reachable": 100, "retrieved": 10, "nnr": 20.0})
+    write_cards(cards)
+    run.cmd_report(argparse.Namespace(all_versions=False, pair=["generated:ours", "generated:lean-optimal"]))
+    assert "| T1 | ≈ | higher | B better | 33 ▲ | 14.3 | 3/3 |" in (evals_dir / "RESULTS.md").read_text(encoding="utf-8")
+
+
 @pytest.mark.parametrize("card, errors, low_disk, expected", [
     ({"run": {"returncode": 0, "seconds": 3654},
       "final_message": "The required internal critique could not be completed after the disk filled."}, "", False, "infra"),

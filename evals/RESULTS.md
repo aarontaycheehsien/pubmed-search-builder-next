@@ -1,6 +1,6 @@
 # Evaluation results
 
-Generated 20261222T142337Z by `python evals/run.py report`.
+Generated 20261222T142814Z by `python evals/run.py report`.
 
 Recall is over gold records in PubMed on or before `as_of`; in the seeded condition the three seeds are excluded. `unseen` recall leaves out gold records the agent itself screened into its sets. NNR is total results divided by gold retrieved: a workload proxy, not precision. Generated rows show the mean (min-max) over `ok` runs.
 
@@ -74,14 +74,14 @@ Frozen before their first run; misses and audits are never kept. Claim an improv
 
 | Topic | Recall A vs B | Results A vs B | Frontier | Δresults / Δgold | NNR B | Runs A/B |
 |---|---|---|---|---:|---:|---:|
-| Cohen_2006_ACEInhibitors | ≈ | ≈ | within spread | n/a | 510.6 | 3/3 |
+| Cohen_2006_ACEInhibitors | ≈ | ≈ | within spread | n/a | 510.7 | 3/3 |
 | Cohen_2006_ADHD | ≈ | ≈ | within spread | n/a | 145.8 | 3/3 |
 | Cohen_2006_Antihistamines | ≈ | ≈ | within spread | 1,058 ▲ | 104.6 | 3/3 |
-| Cohen_2006_Estrogens | ≈ | ≈ | within spread | n/a | 406.2 | 3/3 |
+| Cohen_2006_Estrogens | ≈ | ≈ | within spread | n/a | 404.6 | 3/3 |
 | Cohen_2006_UrinaryIncontinence | ≈ | ≈ | within spread | n/a | 34.2 | 2/3 † |
-| healthcare-nudging | ≈ | higher | B better | 1,091 ▲ | 154.1 | 3/3 |
-| housing-first-criminal-justice | ≈ | higher | B better | 1,679 ▲ | 90.2 | 3/3 |
-| school-restorative-practice | ≈ | ≈ | within spread | 2,654 ▲ | 235.8 | 1/3 † |
+| healthcare-nudging | ≈ | higher | B better | 1,091 ▲ | 153.0 | 3/3 |
+| housing-first-criminal-justice | ≈ | higher | B better | 1,679 ▲ | 88.8 | 3/3 |
+| school-restorative-practice | ≈ | ≈ | within spread | 2,654 ▲ | 246.6 | 1/3 † |
 | social-prescribing-older-adults | ≈ | ≈ | within spread | 5,306 ▲ | 451.2 | 3/3 |
 | work-directed-return-to-work | ≈ | higher | B better | n/a | 738.3 | 3/3 |
 
