@@ -101,6 +101,15 @@ def test_stage_skill_copies_skill_but_not_evals(tmp_path):
     staged = drivers.stage_skill(harness.REPO, run)
     assert (staged / "SKILL.md").exists() and (staged / "scripts" / "psb.py").exists()
     assert not (staged / "evals").exists() and not (staged / "tests").exists()
+    assert not (staged / "docs").exists()
+    assert set(p.name for p in staged.iterdir()) <= set(drivers.SKILL_ITEMS)
+
+
+def test_third_party_skills_keep_support_files(tmp_path):
+    other = tmp_path / "other"
+    other.mkdir()
+    (other / "guide.md").write_text("read this")
+    assert (drivers.stage_skill(other, tmp_path / "run") / "guide.md").exists()
 
 
 def test_leakage_flags_openalex_searches_without_the_as_of_bound(tmp_path):

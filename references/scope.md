@@ -98,6 +98,13 @@ If a known record is lost, broaden the block and test again, or leave it optiona
 decision and the numbers in the concept's `rationale`. A concept left optional stays in the
 audit as a tested alternative.
 
+## When the choice is different for different wording
+
+If a broad term needs context that a precise term does not, test two [alternative search
+paths](search-paths.md). Apply the admission test to any concept required across both.
+Compare the full union against the broad fallback. Keep a credible route for records that
+lack the optional wording. Document any promotion and its evidence.
+
 ## Fragile concepts
 
 A concept is fragile when failing to find its usual label is weak evidence that a paper lacks

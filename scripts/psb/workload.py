@@ -163,6 +163,31 @@ def compare_version(ws: Workspace, result: dict, baseline: Strategy, version: in
     return comparison
 
 
+def screening_queue(original: list[set[str]], revised: list[set[str]]) -> dict:
+    """Apply the six-draft rule to complete, deduplicated PMID sets. The first original is the baseline."""
+    if len(original) != 3 or len(revised) != 3 or not all(original + revised):
+        raise ValueError("Supply three nonempty original and three nonempty revised PMID lists.")
+
+    def majority(sets):
+        a, b, c = sets
+        return (a & b) | (a & c) | (b & c)
+
+    proposed = (set.intersection(*original) | set.intersection(*revised)
+                | (majority(original) & majority(revised)))
+    baseline = original[0]
+    switch = len(baseline) > min(map(len, original)) and len(proposed) < len(baseline)
+    first = proposed if switch else baseline
+    pool = set.union(*original, *revised)
+    return {
+        "original_counts": list(map(len, original)), "revised_counts": list(map(len, revised)),
+        "baseline": len(baseline), "proposed": len(proposed), "switched": switch,
+        "first_pass_count": len(first), "deferred_count": len(pool - first),
+        "original_deferred": len(baseline - first), "newly_added": len(first - baseline),
+        "first_pass": sorted(first, key=int), "deferred": sorted(pool - first, key=int),
+        "reading": "Screening order only. Retain all deferred records for review.",
+    }
+
+
 def zero_hit_plan(remaining: int, found: int, target: int) -> dict:
     """Smallest fixed random sample rejecting too many misses at one-sided 5%, if zero positives."""
     if remaining < 1 or found < 1 or not 1 <= target <= 100:

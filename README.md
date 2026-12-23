@@ -109,6 +109,34 @@ The core loop is:
 
 **construct → execute → measure → diagnose → revise → critique → validate**
 
+## Search design and screening order
+
+For a broad search, test whether two ways of describing an eligible study can share
+the work. A distinctive method may need only a broad population description. A generic
+method may need a more specific population. Group the paths with `combine`, as in
+`(population AND named_method) OR (specific_population AND method_family)`.
+`psb eval` measures the records and known PMIDs unique to each path.
+
+Use `psb neighbors --set seeds --outside-strategy` to check Similar
+Articles for candidates beyond the current search and known sets. Screen these separately.
+
+See [testing alternative search paths](references/search-paths.md) for the workflow
+and [the development study](docs/screening-load.md) for observed tradeoffs. In a
+[paired Sol pilot](docs/sol-screening-pilot.md), one search shrank by 18.5% and the other
+grew by 7.1%. The combined workload barely changed. In a separate
+[six-topic design comparison](docs/sol-design-comparison.md), the revised searches
+retrieved 96.4% of non-seed benchmark records versus 94.7% for the originals, at a
+6.0% increase in results. Review each proposed change for losses and workload.
+
+### Optional first-pass queue
+
+With six complete PMID exports for the same review and cutoff, use the
+[combination rule](references/search-paths.md#prioritize-six-complete-exports)
+to order screening. On six external CLEF reviews, it reduced first-pass records
+from 177,394 to 156,680 (11.7%) across 18 comparisons and retained all 870 original
+non-seed benchmark hits. The three repeats used the same papers. The saving
+excludes later screening and audits. Keep every deferred record available.
+
 ## How known relevant records are used
 
 Classify each known relevant record by source and role, then apply the corresponding safeguards.
@@ -251,6 +279,7 @@ python scripts/psb.py --workspace runs/demo report
 | `lint` | Run offline syntax and design checks. |
 | `eval` | Measure counts, known-record recall, failing blocks, ablation, what AND-ing each optional block would save and lose, and changes since the previous version. |
 | `eval --compare-version N` | Replay an earlier strategy against the current known records and cutoff. Show records added and removed separately. |
+| `screening-queue` | Split six complete PMID exports into first-pass and deferred records. |
 | `audit-plan` | Calculate the sample size for a single random audit of deferred records. |
 | `terms rank`, `terms miss` | Inspect candidate vocabulary, and for each missed record the likeliest reason each failing block missed it. |
 | `critic packet`, `critic check`, `critic override` | Generate and validate PRESS-structured critique rounds. |

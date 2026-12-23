@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from psb import cli, deliver, workload
+from psb import cli, deliver, progress, workload
 from psb.evaluate import evaluate
 from psb.ncbi import NcbiError
 from psb.workspace import WorkspaceError, write_json
@@ -233,6 +233,34 @@ def test_invalid_screening_budget(make_ws, budget):
     assert not pm.queries
 
 
+def test_related_supplement_filters_before_limit_and_requires_current_eval(make_ws, monkeypatch, capsys):
+    ws, _ = make_ws(ATOMS, links={("1", "similar"): [("2", 90), ("3", 80), ("4", 70), ("5", 60), ("6", 50)]})
+    draft(ws, "a", None)
+    ws.save_set("seeds", "seed", ["1"])
+    ws.save_set("other", "validation", ["4"])
+    monkeypatch.setattr(cli, "workspace", lambda args: ws)
+    snapshot(ws)
+    for held in (["--set", "other"], ["4"]):
+        assert cli.main(["neighbors", "--outside-strategy", *held]) == 1
+        assert "development records" in json.loads(capsys.readouterr().out)["error"]
+    argv = ["neighbors", "--outside-strategy", "--set", "seeds"]
+    assert cli.main(argv + ["--limit", "1"]) == 0
+    first = json.loads(capsys.readouterr().out)
+    assert first["outside_strategy"] == {"version": 1, "already_retrieved": 2, "complete": False}
+    assert first["candidates"] == 2 and first["rows"][0]["pmid"] == "5"
+    assert cli.main(argv + ["--max-per-seed", "4"]) == 0
+    assert not json.loads(capsys.readouterr().out)["outside_strategy"]["complete"]
+    assert cli.main(argv) == 0
+    assert json.loads(capsys.readouterr().out)["outside_strategy"]["complete"]
+    assert progress.batches(ws)[-1]["pmids"] == ["5", "6"]
+    assert progress.batches(ws)[-1]["query"] == ws.last_evaluation()["query"]
+    section = " ".join(deliver._citation_section(evaluate(ws)))
+    assert "outside v1" in section and "0 of 2 shown (all candidates shown)" in section
+    draft(ws, "b", None)
+    assert cli.main(argv) == 1
+    assert "changed" in json.loads(capsys.readouterr().out)["error"]
+
+
 @pytest.mark.parametrize("found, target, expected", [(50, 95, 6316), (50, 99, 9500), (100, 95, 3930),
                                                      (100, 100, 9500), (200000, 95, 0)])
 def test_exact_audit_size(found, target, expected):
@@ -264,8 +292,50 @@ def test_noise_checks_do_not_display_or_fetch_held_out_records(make_ws, monkeypa
     assert "Title 7" not in (ws.root / "records.jsonl").read_text()
 
 
+def test_zero_supplement_is_logged_and_post_cutoff_origins_are_refused(make_ws, monkeypatch, capsys):
+    ws, _ = make_ws(ATOMS)
+    draft(ws, "a", None)
+    write_json(ws.root / "protocol.json", dict(ws.protocol(), as_of="2020-02-01"))
+    snapshot(ws)
+    monkeypatch.setattr(cli, "workspace", lambda args: ws)
+    assert cli.main(["neighbors", "1", "--outside-strategy"]) == 0
+    assert json.loads(capsys.readouterr().out)["candidates"] == 0
+    assert progress.batches(ws)[-1]["outside_strategy"]["complete"]
+    assert cli.main(["neighbors", "999", "--outside-strategy"]) == 1
+    assert "cutoff" in json.loads(capsys.readouterr().out)["error"]
+
+
 def test_audit_plan_is_an_offline_cli_command(capsys):
     assert cli.main(["audit-plan", "--remaining", "10000", "--found", "50", "--target", "95"]) == 0
     assert json.loads(capsys.readouterr().out)["sample_size"] == 6316
     assert cli.main(["audit-plan", "--remaining", "10000", "--found", "0", "--target", "95"]) == 1
     assert not json.loads(capsys.readouterr().out)["ok"]
+
+
+def test_screening_queue_preserves_every_pmid(tmp_path, capsys):
+    files = []
+    for i, ids in enumerate(["1 2 3 4 5 05", "1 2", "1 6", "2 6 7", "2 7", "7 8"]):
+        path = tmp_path / f"{i}.txt"
+        path.write_text(ids.replace(" ", "\n"), encoding="utf-8-sig")
+        files.append(str(path))
+    argv = ["screening-queue", "--original", *files[:3], "--revised", *files[3:]]
+    assert cli.main(argv) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["switched"] and result["baseline"] == 5
+    assert result["first_pass"] == ["1", "2", "7"]
+    assert result["deferred"] == ["3", "4", "5", "6", "8"]
+    assert result["original_deferred"] == 3 and result["newly_added"] == 1
+    assert cli.main(argv[:-1] + [files[0]]) == 1
+    assert "separate" in json.loads(capsys.readouterr().out)["error"]
+    for invalid in ("", "not-a-pmid"):
+        Path(files[-1]).write_text(invalid)
+        assert cli.main(argv) == 1
+        assert not json.loads(capsys.readouterr().out)["ok"]
+
+
+@pytest.mark.parametrize("other,proposal", [("12", "1"), ("1", "12"), ("1", "123")])
+def test_screening_queue_keeps_smallest_baseline_or_no_saving(other, proposal):
+    original = [set("12"), set(other), set("34")]
+    result = workload.screening_queue(original, [set(proposal)] * 3)
+    assert not result["switched"]
+    assert result["first_pass"] == ["1", "2"] and result["deferred"] == ["3", "4"]

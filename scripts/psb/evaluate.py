@@ -255,6 +255,8 @@ def citation_searches(ws: Workspace) -> list[dict]:
                      "direction": " + ".join(directions), "seed_records": len(batch.get("from") or []),
                      "candidates": batch.get("total"), "shown": len(pmids),
                      "truncated": batch.get("truncated", []),
+                     **({"outside_strategy": batch["outside_strategy"],
+                         "screened": sum(p in screened for p in pmids)} if batch.get("outside_strategy") else {}),
                      "screened_in": sum(1 for p in pmids if (screened.get(p) or {}).get("decision") == "include")})
     return rows
 
@@ -461,6 +463,8 @@ def evaluate(ws: Workspace, *, term_counts: bool = True, term_impact: bool = Fal
                 measured = any((ws.root / "impact").glob("*.txt"))
                 result["large_result"] = {
                     "count": result["count"], "threshold": threshold, "term_impact_measured": measured,
+                    "path_advice": ("Test complementary paths with combine, then use --compare-version to check "
+                                    "both differences against the broad search. Never cut a path to meet a budget alone."),
                     "advice": ("The result is still large. Term impact was measured for an earlier version of the "
                                "strategy: run psb eval --term-impact again only if the blocks have changed much since."
                                if measured else

@@ -20,7 +20,11 @@ SKILL_ITEMS = ("SKILL.md", "scripts", "references", ".env")
 def stage_skill(skill_dir: Path, run_dir: Path) -> Path:
     target = run_dir / "skill"
     target.mkdir(parents=True)
+    # The builder's docs and archived reports can reveal the development answer keys.
+    builder = (skill_dir / "scripts" / "psb" / "validation.py").is_file()
     for name in os.listdir(skill_dir):
+        if builder and name not in SKILL_ITEMS:
+            continue
         source = skill_dir / name
         if name.startswith(".") and name != ".env":
             continue

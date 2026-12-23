@@ -227,6 +227,14 @@ def cmd_sample(args) -> dict:
 
 def cmd_neighbors(args) -> dict:
     ws = workspace(args)
+    outside = getattr(args, "outside_strategy", False)
+    if outside:
+        if args.source != "pubmed" or args.links != "similar":
+            raise UsageError("--outside-strategy requires PubMed --links similar")
+        evaluation = deliver.latest_evaluation(ws)
+        if not evaluation.get("ok") or not measured(evaluation):
+            raise UsageError("run a successful psb eval before requesting a supplement")
+        args.exclude_known = True
     if args.max_per_seed < 1 or args.limit < 1:
         raise UsageError("--max-per-seed and --limit must be positive")
     if args.source == "openalex":
@@ -235,6 +243,11 @@ def cmd_neighbors(args) -> dict:
                                   max_per_seed=args.max_per_seed, limit=args.limit, exclude_known=args.exclude_known,
                                   set_names=args.set or [])
     pmids = pmid_args(ws, args.pmids, args.set)
+    if outside:
+        if ws.held_out_pmids().intersection(pmids):
+            raise UsageError("use development records only, without validation or benchmark PMIDs")
+        if ws.pubmed.as_of and set(pmids) - ws.pubmed.existing(pmids):
+            raise UsageError("all supplement origins must be available in PubMed by the current cutoff")
     known = {p for d in ws.sets().values() for p in d.get("pmids", [])} if args.exclude_known else set()
     scores: dict[str, dict] = {}
     no_refs: list[str] = []
@@ -260,11 +273,17 @@ def cmd_neighbors(args) -> dict:
     if ws.pubmed.as_of and candidates:
         dated = ws.pubmed.existing([e["pmid"] for e in candidates])
         candidates = [e for e in candidates if e["pmid"] in dated]
+    if outside:
+        already = ws.pubmed.among(evaluation["query"], [e["pmid"] for e in candidates])
+        candidates = [e for e in candidates if e["pmid"] not in already]
     candidates.sort(key=lambda e: (-len(set(e["from"])), -e["best_score"], e["pmid"]))
     rows = [{**e, "links": sorted(e["links"]), "from": sorted(set(e["from"]))} for e in candidates[: args.limit]]
     body = {"ok": True, "seeds": len(pmids), "candidates": len(candidates), "shown": len(rows), "rows": rows,
             "raw_links": raw_links, "truncated": truncated,
             "note": "Neighbours are candidates, not relevant records: screen them before using them for mining."}
+    if outside:
+        body["outside_strategy"] = {"version": evaluation["version"], "already_retrieved": len(already),
+                                    "complete": not truncated and len(rows) == len(candidates)}
     if truncated or len(rows) < len(candidates):
         body["note"] += (" Some links or candidates were omitted. --max-per-seed caps each link type before "
                          "deduplication and exclusions. --limit caps the final list shown for screening.")
@@ -281,10 +300,14 @@ def cmd_neighbors(args) -> dict:
                  "shown": len(rows), "exclude_known": args.exclude_known,
                  "per_link": {link: sum(1 for e in candidates if link in e["links"]) for link in links},
                  "known": sum(1 for p in scores if p in in_sets and p not in pmids)}
-        if rows or truncated:
+        if outside:
+            found["outside_strategy"] = body["outside_strategy"]
+        if rows or truncated or outside:
             found["truncated"] = truncated
             found["batch"] = progress.record_batch(ws, "neighbors:" + ",".join(links), progress.neighbors_label(links, pmids, found["sets"]),
                                                    [r["pmid"] for r in rows], total=len(candidates), origin=pmids,
+                                                   query=evaluation["query"] if outside else None,
+                                                   outside_strategy=body.get("outside_strategy"),
                                                    origins={r["pmid"]: r["from"] for r in rows}, truncated=truncated)["batch"]
         return found
     return progress.attach(body, ws, "neighbors", data)
@@ -386,6 +409,18 @@ def _eval_signature(evaluation: dict) -> tuple:
     return (evaluation.get("count"), evaluation.get("review_sha256"),
             validation.digest(evaluation.get("translation_issues", [])),
             validation.digest(evaluation.get("sets", {})))
+
+
+def cmd_screening_queue(args) -> dict:
+    def pmids(path):
+        # Normalize one line at a time so a large export stays linear in size.
+        with path.open(encoding="utf-8-sig") as stream:
+            return {p for line in stream for p in normalize_pmids([line])}
+
+    files = args.original + args.revised
+    if len({path.resolve() for path in files}) != 6:
+        raise UsageError("Supply six separate search exports.")
+    return workload.screening_queue([pmids(f) for f in args.original], [pmids(f) for f in args.revised])
 
 
 def cmd_eval(args) -> dict:
@@ -581,6 +616,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--max-per-seed", type=int, default=50)
     p.add_argument("--limit", type=int, default=100)
     p.add_argument("--exclude-known", action="store_true", help="drop PMIDs already in a set")
+    p.add_argument("--outside-strategy", action="store_true",
+                   help="only PubMed similar articles outside the current evaluation and all known sets")
     p.add_argument("--source", choices=["pubmed", "openalex"], default="pubmed",
                    help="openalex: reference lists (refs) and citing works (citedin) from OpenAlex; origins may be DOIs or OpenAlex IDs")
     p.set_defaults(func=cmd_neighbors)
@@ -650,6 +687,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--term-impact", action="store_true",
                    help="also measure the records and known records each term alone adds (two requests per term)")
     p.set_defaults(func=cmd_eval)
+
+    p = sub.add_parser("screening-queue", help="prioritize six complete PMID exports and retain the deferred pool")
+    p.add_argument("--original", nargs=3, type=Path, required=True, help="three original exports, baseline first")
+    p.add_argument("--revised", nargs=3, type=Path, required=True, help="three complementary search exports")
+    p.set_defaults(func=cmd_screening_queue)
 
     p = sub.add_parser("audit-plan", help="size a single random zero-hit check of an unscreened pool")
     p.add_argument("--remaining", type=int, required=True)

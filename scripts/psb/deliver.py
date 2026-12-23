@@ -287,6 +287,12 @@ def _citation_section(evaluation: dict) -> list[str]:
                      f"{row['seed_records']} | {row['candidates'] if row['candidates'] is not None else 'n/a'} | {row['shown']} | "
                      f"{row['screened_in']} |")
     for row in rows:
+        if supplement := row.get("outside_strategy"):
+            coverage = "all candidates shown" if supplement["complete"] else "partial list"
+            lines += ["", f"Batch {row['batch']} checked Similar Articles outside v{supplement['version']} and "
+                      f"the known sets. Excluded {supplement['already_retrieved']:,} matches to the search. "
+                      f"Screening decisions recorded for {row['screened']:,} of {row['shown']:,} shown ({coverage}). "
+                      "These candidates do not increase Boolean recall."]
         if capped := row.get("truncated"):
             lines += ["", f"Batch {row['batch']} retained {sum(c['kept'] for c in capped):,} of "
                       f"{sum(c['available'] for c in capped):,} links across capped lists before deduplication and exclusions."]

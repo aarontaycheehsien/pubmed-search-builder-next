@@ -287,7 +287,7 @@ def batches(ws: Workspace) -> list[dict]:
 def record_batch(ws: Workspace, via: str, label: str, pmids: list[str], *, total: int,
                  origin: list[str] | None = None, query: str | None = None,
                  origins: dict[str, list[str]] | None = None, truncated: list[dict] | None = None,
-                 sample: dict | None = None) -> dict:
+                 sample: dict | None = None, outside_strategy: dict | None = None) -> dict:
     """Append a candidate batch. ``origins`` maps each PMID to the known records it was linked
     from, so a record can be traced to the review whose reference list held it."""
     entry = {"batch": f"C{len(batches(ws)) + 1}", "via": via, "label": label, "from": list(origin or []),
@@ -299,6 +299,8 @@ def record_batch(ws: Workspace, via: str, label: str, pmids: list[str], *, total
         entry["truncated"] = truncated
     if sample is not None:
         entry["sample"] = sample
+    if outside_strategy:
+        entry["outside_strategy"] = outside_strategy
     _append(ws.root / "candidates.jsonl", entry)
     return entry
 
@@ -526,6 +528,9 @@ def _neighbors(ws, data):
         lines.append(f"- {LINK_DETAIL.get(link, link).capitalize()}: {_n((data.get('per_link') or {}).get(link, 0))}")
     if data.get("warning"):
         lines.append("- " + data["warning"])
+    if supplement := data.get("outside_strategy"):
+        lines.append(f"- Outside v{supplement['version']} and the known sets · "
+                     f"{_n(supplement['already_retrieved'])} already retrieved and excluded")
     if capped := data.get("truncated"):
         lines.append("- Before deduplication and exclusions, --max-per-seed kept "
                      f"{sum(c['kept'] for c in capped):,} of {sum(c['available'] for c in capped):,} links "
@@ -870,7 +875,8 @@ def _intake_request(ws, data):
     asks = [] if data.get("have_question") else ["The review question in plain language"]
     asks += ["Known relevant articles (PMIDs, DOIs or PMCIDs), if you have any (optional)",
              "Depth: quick, standard (default) or thorough",
-             "Required limits, such as study designs (for example randomised trials only), dates or languages, if any"]
+             "Required limits, such as study designs (for example randomised trials only), dates or languages, if any",
+             "Approximate number of PubMed records your team can screen (optional, a planning target)"]
     return "Request", ["To build the search I need:", *[f"{i}. {a}" for i, a in enumerate(asks, 1)],
                        'Reply "proceed" to use the defaults for anything you leave out.']
 
