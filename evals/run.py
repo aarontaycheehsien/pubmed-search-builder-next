@@ -4,6 +4,7 @@
     python evals/run.py baselines [TOPIC ...]            score naive and reference strategies
     python evals/run.py score TOPIC --strategy-file F     score any strategy
     python evals/run.py generate TOPIC --driver claude    run a skill end to end, then score it
+    python evals/run.py rank [TOPIC ...]                  add ranked screening to saved scorecards
     python evals/run.py freeze TOPIC ...                  freeze never-run topics as held-out
     python evals/run.py report                            aggregate results into evals/RESULTS.md
 
@@ -34,6 +35,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import drivers  # noqa: E402
 import harness  # noqa: E402
+import ranking  # noqa: E402
 from psb import config, deliver  # noqa: E402
 from psb.workspace import Workspace  # noqa: E402
 
@@ -175,16 +177,67 @@ def cmd_baselines(args) -> int:
 
 
 def cmd_score(args) -> int:
+    if args.rank:
+        check_ranker()
     fixture = harness.load_fixture(args.topic)
     split = guard_topic(fixture, allow_heldout=args.heldout)
     query = Path(args.strategy_file).read_text(encoding="utf-8")
     exclude = set(fixture.get("seeds") or []) if args.condition == "seeded" else set()
     result = harness.score(fixture, query, exclude=exclude)
+    if args.rank:
+        result["ranking"] = ranking.rank(fixture, query, exclude=exclude, max_pool=args.max_pool)
     if split == "heldout":
         harness.record_heldout_look({"topic": fixture["id"], "command": "score", "condition": args.condition})
         result = harness.redact_heldout(result)
     print(json.dumps(result, indent=2))
     return 0
+
+
+def check_ranker() -> None:
+    try:
+        ranking.require()
+    except ranking.RankingError as exc:
+        raise SystemExit(str(exc)) from exc
+
+
+def try_rank(fixture: dict, query: str, exclude: set[str], max_pool: int) -> dict:
+    """Ranked screening, with any failure recorded instead of raised: it must never cost a scorecard."""
+    try:
+        return ranking.rank(fixture, query, exclude=exclude, max_pool=max_pool)
+    except Exception as exc:  # noqa: BLE001
+        return {"ranker": ranking.RANKER, "error": f"{type(exc).__name__}: {exc}"[:300]}
+
+
+def describe_ranking(result: dict) -> str:
+    if "gold_ranks" not in result:
+        return f"not ranked ({result.get('skipped') or result.get('error')})"
+    reached = result["screened_to_95"]
+    return (f"screened to 95%={reached if reached is not None else 'not reached'} "
+            f"(to 95% of those retrieved={result['screened_to_95_of_retrieved']}) of {result['pool']}")
+
+
+def cmd_rank(args) -> int:
+    """Add ranked screening to scorecards that have a strategy, without running any agent."""
+    check_ranker()
+    status = 0
+    for fixture, split in topics(args.topics, allow_heldout=args.heldout):
+        folder = harness.RESULTS / re.sub(r"[^A-Za-z0-9_.-]", "_", fixture["id"])
+        for path in sorted(folder.glob("*.json")):
+            card = json.loads(path.read_text(encoding="utf-8"))
+            if not card.get("strategy") or harness.run_status(card) != "ok" or (args.source and card["source"] not in args.source):
+                continue
+            done = card.get("ranking") or {}
+            if not args.force and done.get("ranker") == ranking.RANKER and "error" not in done \
+                    and not ("skipped" in done and done["pool"] <= args.max_pool):
+                continue
+            exclude = set(fixture.get("seeds") or []) if card.get("condition") == "seeded" else set()
+            card["ranking"] = try_rank(fixture, card["strategy"], exclude, args.max_pool)
+            if split == "heldout":
+                harness.record_heldout_look({"topic": fixture["id"], "command": "rank", "run_label": path.stem})
+            save(fixture["id"], path.stem, seal(card, split))
+            status = 2 if "error" in card["ranking"] else status
+            print(f"{path.stem[:60]:61} {describe_ranking(card['ranking'])}", flush=True)
+    return status
 
 
 def child_env(skill_dir: Path, as_of: str | None) -> dict:
@@ -234,6 +287,8 @@ def generate_once(args, fixture: dict, split: str, *, skill_dir: Path, skill_nam
         card["strategy"] = " ".join(query.split())
         card["strategy_path"] = strategy_path.relative_to(run_dir).as_posix()
         card.update(harness.score(fixture, query, exclude=set(seeds), seen=seen))
+        if args.rank:
+            card["ranking"] = try_rank(fixture, query, set(seeds), args.max_pool)
         card["leakage"] = harness.leakage(fixture, run_dir, transcript)
     else:
         card["error"] = "no current protected delivery" if protected else "no final_strategy.txt"
@@ -263,13 +318,17 @@ def generate_once(args, fixture: dict, split: str, *, skill_dir: Path, skill_nam
     print(f"  status={card['status']} recall={card.get('recall_percent')}% "
           f"({card.get('retrieved')}/{card.get('gold_reachable')}) unseen={card.get('unseen_recall_percent')}% "
           f"count={card.get('count')} cost=${card['run'].get('cost_usd')} seconds={card['run'].get('seconds')} "
-          f"leakage={card.get('leakage')}\n  scorecard: {out}", flush=True)
+          f"leakage={card.get('leakage')}\n"
+          + (f"  {describe_ranking(card['ranking'])}\n" if card.get("ranking") else "")
+          + f"  scorecard: {out}", flush=True)
     if card["status"] == "ok" and not getattr(args, "keep_run_dirs", False):  # scorecard and audit are saved; failures stay for diagnosis
         shutil.rmtree(run_dir, ignore_errors=True)
     return card
 
 
 def cmd_generate(args) -> int:
+    if args.rank:
+        check_ranker()  # before paying for a run
     fixture = harness.load_fixture(args.topic)
     split = guard_topic(fixture, allow_heldout=args.heldout)
     skill_dir = Path(args.skill).resolve()
@@ -334,9 +393,22 @@ def mean_of(values: list) -> float | None:
     return statistics.mean(values) if values else None
 
 
+def screened(cards: list[dict]) -> str:
+    """Records screened to 95% recall. Runs whose search retrieves too little to get there are
+    counted, never averaged away."""
+    ranked = [c["ranking"] for c in cards if ranking.usable(c)]
+    if not ranked:
+        return "n/a"
+    reached = [r["screened_to_95"] for r in ranked if r["screened_to_95"] is not None]
+    notes = [f"{len(ranked) - len(reached)}/{len(ranked)} not reached"] if len(reached) < len(ranked) else []
+    if len(ranked) < len(cards):
+        notes.append(f"{len(cards) - len(ranked)} unranked")
+    return "; ".join(([spread(reached)] if reached else []) + notes)
+
+
 def results_table(groups: dict[tuple, list[dict]]) -> list[str]:
-    lines = ["| Topic | Source | Condition | Version | Runs | Recall % | Unseen recall % | Results | NNR | Cost $ |",
-             "|---|---|---|---|---:|---|---|---:|---:|---:|"]
+    lines = ["| Topic | Source | Condition | Version | Runs | Recall % | Unseen recall % | Results | NNR | Screened to 95% | Cost $ |",
+             "|---|---|---|---|---:|---|---|---:|---:|---|---:|"]
     for (topic, source, condition, driver, version), group in sorted(groups.items()):
         statuses = [harness.run_status(c) for c in group]
         ok = [c for c, s in zip(group, statuses) if s == "ok"]
@@ -348,7 +420,7 @@ def results_table(groups: dict[tuple, list[dict]]) -> list[str]:
         lines.append(
             f"| {topic[:40]} | {label} | {condition} | {version} | {runs} | {spread([c['recall_percent'] for c in ok])} "
             f"| {spread([c.get('unseen_recall_percent') for c in ok])} | {spread([c.get('count') for c in ok])} "
-            f"| {spread([c.get('nnr') for c in ok])} | {spread([c.get('run', {}).get('cost_usd') for c in ok])} |")
+            f"| {spread([c.get('nnr') for c in ok])} | {screened(ok)} | {spread([c.get('run', {}).get('cost_usd') for c in ok])} |")
     return lines
 
 
@@ -367,7 +439,7 @@ def paired_table(groups: dict[tuple, list[dict]], a: str, b: str) -> list[str]:
             continue
         tally = {"win": 0, "tie": 0, "loss": 0}
         heavy = thin_topics = 0
-        rows = []
+        rows, ratios = [], []
         for topic in paired:
             ca, cb = ok[(driver, condition, topic, a)], ok[(driver, condition, topic, b)]
             ra, rb = mean_of([c["recall_percent"] for c in ca]), mean_of([c["recall_percent"] for c in cb])
@@ -379,14 +451,29 @@ def paired_table(groups: dict[tuple, list[dict]], a: str, b: str) -> list[str]:
             heavy += bool(ratio is not None and ratio > WORKLOAD_FLAG)
             thin = len(ca) < MIN_RUNS or len(cb) < MIN_RUNS
             thin_topics += thin
+            same = ranking.matched(ca, cb)
+            if same:
+                ratios.append(same["a"] / same["b"])
+                screening = f"{same['a']:,.0f} | {same['b']:,.0f} | {ratios[-1]:.2f} | {same['recall_percent']}"
+            else:
+                screening = "n/a | n/a | n/a | n/a"
             rows.append(f"| {topic[:40]} | {round(ra, 1)} | {round(rb, 1)} | {result} | {round(na or 0):,} "
-                        f"| {round(nb or 0):,} | {ratio}{' ⚠' if flagged else ''} | {len(ca)}/{len(cb)}{' †' if thin else ''} |")
+                        f"| {round(nb or 0):,} | {ratio}{' ⚠' if flagged else ''} | {screening} | {len(ca)}/{len(cb)}{' †' if thin else ''} |")
+        overall = ranking.ratio_interval(ratios)
+        summary = (f"Records screened, A/B at matched recall: geometric mean ratio {overall[0]:.2f} (95% interval "
+                   f"{overall[1]:.2f} to {overall[2]:.2f}) over {len(ratios)} of {len(paired)} topics. An interval that "
+                   "includes 1 shows no difference either way." if overall else
+                   f"Records screened: {len(ratios)} of {len(paired)} topics have every run ranked; "
+                   "`run.py rank` adds rankings to saved scorecards.")
         lines += [f"**A = {a} vs B = {b}** ({driver or 'no driver'}, {condition}): {tally['win']} win, {tally['tie']} tie, "
                   f"{tally['loss']} loss on recall; {heavy} topic(s) where A returns more than {WORKLOAD_FLAG:g}× B's results; "
                   f"{thin_topics} topic(s) with fewer than {MIN_RUNS} ok runs a side.",
                   "",
-                  "| Topic | Recall A | Recall B | Recall | Results A | Results B | Ratio A/B | Runs A/B |",
-                  "|---|---:|---:|---|---:|---:|---:|---:|", *rows, ""]
+                  summary,
+                  "",
+                  "| Topic | Recall A | Recall B | Recall | Results A | Results B | Ratio A/B "
+                  "| Screened A | Screened B | Screened A/B | At recall % | Runs A/B |",
+                  "|---|---:|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|", *rows, ""]
     return lines
 
 
@@ -410,6 +497,11 @@ def cmd_report(args) -> int:
         "excluded. `unseen` recall leaves out gold records the agent itself screened into its sets. NNR is total "
         "results divided by gold retrieved: a workload proxy, not precision. Generated rows show the mean (min-max) "
         "over `ok` runs.",
+        "",
+        "Screened to 95% is the primary workload measure: how many records a simulated reviewer reads, in "
+        "active-learning order, to find 95% of all reachable gold records. `not reached` means the search itself "
+        "retrieved fewer than 95%. The paired table compares both sides at the recall the weakest run reaches. "
+        "The simulated reviewer never errs, so use it to compare strategies, not to forecast a saving.",
         "",
         "Version is a hash of the skill as staged into the run (`legacy`: scored before versions were recorded). "
         + ("Every version is shown." if args.all_versions else
@@ -452,7 +544,16 @@ def main() -> int:
     p.add_argument("--strategy-file", required=True)
     p.add_argument("--condition", choices=["noseed", "seeded"], default="noseed")
     p.add_argument("--heldout", action="store_true", help="allow a held-out topic (logged; misses not shown)")
+    p.add_argument("--rank", action="store_true", help="also simulate ranked screening of the result")
+    p.add_argument("--max-pool", type=int, default=ranking.MAX_POOL, help="do not rank a larger result")
     p.set_defaults(func=cmd_score)
+    p = sub.add_parser("rank", help="add ranked screening to saved scorecards (no agent runs)")
+    p.add_argument("topics", nargs="*")
+    p.add_argument("--source", action="append", help="only cards from this source, e.g. generated:ours (repeatable)")
+    p.add_argument("--force", action="store_true", help="rank again cards that already have a current ranking")
+    p.add_argument("--max-pool", type=int, default=ranking.MAX_POOL, help="do not rank a larger result")
+    p.add_argument("--heldout", action="store_true", help="also rank held-out cards (logged; only gold ranks are kept)")
+    p.set_defaults(func=cmd_rank)
     p = sub.add_parser("generate")
     p.add_argument("topic")
     p.add_argument("--driver", choices=sorted(drivers.DRIVERS), default="claude")
@@ -469,6 +570,8 @@ def main() -> int:
     p.add_argument("--retry-infra", type=int, default=0, help="retry a run that failed on quota/rate limits up to N times")
     p.add_argument("--retry-wait", type=int, default=300, help="seconds to wait before an infra retry")
     p.add_argument("--keep-run-dirs", action="store_true", help="keep a delivered run's directory (default: delete it)")
+    p.add_argument("--no-rank", dest="rank", action="store_false", help="skip the ranked-screening simulation")
+    p.add_argument("--max-pool", type=int, default=ranking.MAX_POOL, help="do not rank a larger result")
     p.set_defaults(func=cmd_generate)
     p = sub.add_parser("freeze", help="add never-run topics to the held-out set")
     p.add_argument("topics", nargs="+")

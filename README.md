@@ -319,6 +319,7 @@ uv run --with pytest python -m pytest
 ```
 
 Offline tests use a fake PubMed corpus to test Boolean evaluation and workflow guardrails.
+Add `--with scikit-learn` to include the ranked-screening tests, which are skipped without it.
 
 An opt-in live smoke test is also available:
 

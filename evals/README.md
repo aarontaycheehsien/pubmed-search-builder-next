@@ -9,8 +9,12 @@ python evals/run.py generate CD011926 --driver claude --condition noseed
 python evals/run.py generate CD011926 --driver codex --condition seeded --runs 3
 python evals/run.py generate Bos_2018 --skill <path to another skill> --skill-name lean
 python evals/run.py score CD011926 --strategy-file my_strategy.txt
+python evals/run.py rank CD011926                 # add ranked screening to its saved scorecards
 python evals/run.py report                        # writes evals/RESULTS.md
 ```
+
+`generate` and `rank` need scikit-learn (`pip install "scikit-learn>=1.3"`); `generate --no-rank`
+does without. The skill itself still has no dependencies.
 
 ## Replay: testing the tools without an agent
 
@@ -49,6 +53,45 @@ retrieved 737, with three additions and zero removals. PMID 9934234 prompted the
 PMID 30007150 also passed title/abstract screening under the fixture criteria. PMID 17803166
 described drills for hospital personnel. All six fixture positives were already in the original
 search. Counts describe a live index and can change between replays.
+
+## Ranked screening: the workload measure
+
+The result count charges a strategy for every record it returns, which only holds for a team that
+screens them all in no order. `ranking.py` simulates the alternative: a broad Boolean search, then
+screening in an order that is relearned from each decision.
+
+1. Fetch the title, abstract, MeSH headings and keywords of every record the strategy retrieves.
+2. Start with the records closest to the question and eligibility criteria (BM25). In the seeded
+   condition the model starts from the seeds, which are not screened again.
+3. The simulated reviewer labels a batch from the answer key; a logistic regression on TF-IDF is
+   refitted and orders the rest; repeat.
+
+Each scorecard's `ranking` then holds:
+
+| Field | Meaning |
+|---|---|
+| `screened_to_95` | **Primary.** Records screened to find 95% of all *reachable* gold records. `null` when the search retrieves fewer than 95% |
+| `screened_to_95_of_retrieved` | The same, for 95% of the gold the search did retrieve. It rewards a narrow search for what it missed, so never compare strategies on it alone |
+| `gold_ranks` | Position of each gold record in the screening order (no PMIDs, so held-out cards keep it) |
+| `stopping_rule` | What a reviewer who stops after max(200, 5% of the result) irrelevant records in a row would screen and find. Fixed in advance; do not tune it |
+| `skipped`, `error` | Why there is no ranking. Results above `--max-pool` (40,000) are skipped |
+
+`report` compares two sources at **matched recall**: the records each screens to find as many gold
+records as the weakest run on either side retrieves. It gives the geometric mean ratio over topics
+with a 95% interval; claim a workload change only when that interval excludes 1. A topic with any
+unranked run is left out, because the unranked run is usually the largest. Read it beside the
+recall columns: matching at the weaker side's recall ignores what the stronger side finds beyond it.
+
+Limits of the simulation:
+
+- The reviewer never errs and knows final inclusions, not title-and-abstract decisions. Real
+  savings are smaller.
+- Knowing when 95% has been reached is a separate, unsolved problem; see `stopping_rule`.
+- MeSH headings are today's, including those added after `as_of`.
+- Rankings are compared only within one `RANKER` version. Change that string whenever the order
+  could change, then run `rank` again.
+
+`rank` runs no agent, but each use on a held-out topic (`--heldout`) is still logged.
 
 ## Fixtures
 
@@ -96,8 +139,9 @@ A topic in no split cannot be run: assign it to dev or freeze it first.
   condition.
 - **Unseen recall** leaves out gold records the agent itself screened into its sets during the
   build. Those records were used to develop the strategy, so recall on them flatters it.
+- **Screened to 95%**: the primary workload measure (see Ranked screening above).
 - **Results** (the count on or before `as_of`) and **NNR** (results per gold record retrieved), a
-  workload proxy rather than precision.
+  workload proxy rather than precision. They describe unranked screening.
 - **Cost and time** from the driver.
 - **Version**: a hash of the skill as staged into the run, with its git commit and dirty flag,
   the harness commit, and the driver version. `report` shows only the latest version of each
