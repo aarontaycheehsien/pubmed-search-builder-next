@@ -96,3 +96,30 @@ Draw uniformly without replacement from the full export, including beyond PubMed
 first 9,999 results. A positive or unresolved record fails the zero-hit test.
 Do not repeat the test after each negative batch. It cannot assess anything the
 search itself missed, and it never stops screening automatically.
+
+## Prioritize six complete exports
+
+Use three conventional searches (A) and three complementary searches (B) for
+the same question, limits and cutoff. Choose the original baseline before
+comparing results. Export one PMID per line from each full search. Verify each
+deduplicated count against PubMed, including results beyond the first 9,999.
+Put the baseline first.
+
+```bash
+python scripts/psb.py screening-queue --original A1.txt A2.txt A3.txt --revised B1.txt B2.txt B3.txt
+```
+
+The proposal includes records found by all three A searches, all three B searches,
+or at least two of each. If the baseline is tied for the smallest A count or the
+proposal is at least as large as the baseline, the baseline goes first.
+Otherwise the proposal goes first. The JSON lists `first_pass` and `deferred`
+together cover the deduplicated union of all six exports. Check known papers
+in the deferred list before relying on the order. The command never edits the
+validated query or makes eligibility decisions.
+
+On six [CLEF TAR 2018](https://github.com/CLEF-TAR/tar/tree/dbc13d02bb3e2f8ebc90e62ff47f5eb591e5ca20/2018-TAR/Task1/Testing)
+test reviews, three repeats yielded 873 of 879 non-seed benchmark hits in the
+first pass versus 870 originally. Eleven of 18 queues shrank, seven stayed the
+same and none lost an original benchmark hit. The 11.7% reduction fell short of
+25%. Two complementary drafts found [PMID 16190409](https://pubmed.ncbi.nlm.nih.gov/16190409/)
+while the first pass missed it. Agreement alone cannot justify exclusion.

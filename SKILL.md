@@ -210,6 +210,11 @@ records, leave-one-block-out ablation, and what changed since the previous versi
 - A one-block search is a result to measure, not a default. Before you settle on one, test the
   most reliably named unsearched concept as an optional block.
 
+If the team has three conventional and three complementary search exports for the
+same review, see [screening order](references/search-paths.md#prioritize-six-complete-exports).
+Use `psb screening-queue` only to prioritize records. Preserve the full search and
+all deferred records. Never count a shorter first pass as completed screening.
+
 If wording gaps remain and development seeds exist, consider a separate Similar Articles
 check with `psb neighbors --set seeds --outside-strategy`. Screen and report any additions
 separately. Never presume a ranked end of the result is safe to skip. See

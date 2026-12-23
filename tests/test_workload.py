@@ -310,3 +310,32 @@ def test_audit_plan_is_an_offline_cli_command(capsys):
     assert json.loads(capsys.readouterr().out)["sample_size"] == 6316
     assert cli.main(["audit-plan", "--remaining", "10000", "--found", "0", "--target", "95"]) == 1
     assert not json.loads(capsys.readouterr().out)["ok"]
+
+
+def test_screening_queue_preserves_every_pmid(tmp_path, capsys):
+    files = []
+    for i, ids in enumerate(["1 2 3 4 5 05", "1 2", "1 6", "2 6 7", "2 7", "7 8"]):
+        path = tmp_path / f"{i}.txt"
+        path.write_text(ids.replace(" ", "\n"), encoding="utf-8-sig")
+        files.append(str(path))
+    argv = ["screening-queue", "--original", *files[:3], "--revised", *files[3:]]
+    assert cli.main(argv) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["switched"] and result["baseline"] == 5
+    assert result["first_pass"] == ["1", "2", "7"]
+    assert result["deferred"] == ["3", "4", "5", "6", "8"]
+    assert result["original_deferred"] == 3 and result["newly_added"] == 1
+    assert cli.main(argv[:-1] + [files[0]]) == 1
+    assert "separate" in json.loads(capsys.readouterr().out)["error"]
+    for invalid in ("", "not-a-pmid"):
+        Path(files[-1]).write_text(invalid)
+        assert cli.main(argv) == 1
+        assert not json.loads(capsys.readouterr().out)["ok"]
+
+
+@pytest.mark.parametrize("other,proposal", [("12", "1"), ("1", "12"), ("1", "123")])
+def test_screening_queue_keeps_smallest_baseline_or_no_saving(other, proposal):
+    original = [set("12"), set(other), set("34")]
+    result = workload.screening_queue(original, [set(proposal)] * 3)
+    assert not result["switched"]
+    assert result["first_pass"] == ["1", "2"] and result["deferred"] == ["3", "4"]

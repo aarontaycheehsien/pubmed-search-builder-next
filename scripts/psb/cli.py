@@ -411,6 +411,18 @@ def _eval_signature(evaluation: dict) -> tuple:
             validation.digest(evaluation.get("sets", {})))
 
 
+def cmd_screening_queue(args) -> dict:
+    def pmids(path):
+        # Normalize one line at a time so a large export stays linear in size.
+        with path.open(encoding="utf-8-sig") as stream:
+            return {p for line in stream for p in normalize_pmids([line])}
+
+    files = args.original + args.revised
+    if len({path.resolve() for path in files}) != 6:
+        raise UsageError("Supply six separate search exports.")
+    return workload.screening_queue([pmids(f) for f in args.original], [pmids(f) for f in args.revised])
+
+
 def cmd_eval(args) -> dict:
     ws = workspace(args)
     evaluation = evaluate(ws, term_counts=not args.no_term_counts, term_impact=getattr(args, "term_impact", False),
@@ -675,6 +687,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--term-impact", action="store_true",
                    help="also measure the records and known records each term alone adds (two requests per term)")
     p.set_defaults(func=cmd_eval)
+
+    p = sub.add_parser("screening-queue", help="prioritize six complete PMID exports and retain the deferred pool")
+    p.add_argument("--original", nargs=3, type=Path, required=True, help="three original exports, baseline first")
+    p.add_argument("--revised", nargs=3, type=Path, required=True, help="three complementary search exports")
+    p.set_defaults(func=cmd_screening_queue)
 
     p = sub.add_parser("audit-plan", help="size a single random zero-hit check of an unscreened pool")
     p.add_argument("--remaining", type=int, required=True)
