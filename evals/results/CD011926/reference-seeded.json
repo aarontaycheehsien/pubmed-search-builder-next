@@ -14,5 +14,46 @@
     "19279393"
   ],
   "nnr": 40.0,
-  "translation_issues": []
+  "translation_issues": [],
+  "ranking": {
+    "ranker": "al-tfidf-lr/1",
+    "scikit_learn": "1.10.0",
+    "pool": 998,
+    "gold_reachable": 26,
+    "gold_ranks": [
+      2,
+      3,
+      4,
+      5,
+      6,
+      9,
+      10,
+      11,
+      13,
+      14,
+      15,
+      16,
+      19,
+      20,
+      22,
+      23,
+      26,
+      27,
+      29,
+      30,
+      34,
+      37,
+      44,
+      52,
+      61
+    ],
+    "screened_to_95": 61,
+    "screened_to_95_of_retrieved": 52,
+    "stopping_rule": {
+      "consecutive_irrelevant": 200,
+      "screened": 261,
+      "found": 25
+    }
+  },
+  "split": "dev"
 }

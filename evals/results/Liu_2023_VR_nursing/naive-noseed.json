@@ -12,5 +12,27 @@
   "recall_percent": 100.0,
   "missed": [],
   "nnr": 62.3,
-  "translation_issues": []
+  "translation_issues": [],
+  "ranking": {
+    "ranker": "al-tfidf-lr/1",
+    "scikit_learn": "1.10.0",
+    "pool": 374,
+    "gold_reachable": 6,
+    "gold_ranks": [
+      4,
+      31,
+      53,
+      54,
+      68,
+      78
+    ],
+    "screened_to_95": 78,
+    "screened_to_95_of_retrieved": 78,
+    "stopping_rule": {
+      "consecutive_irrelevant": 200,
+      "screened": 278,
+      "found": 6
+    }
+  },
+  "split": "dev"
 }

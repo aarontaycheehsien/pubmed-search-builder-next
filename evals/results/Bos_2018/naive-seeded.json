@@ -15,5 +15,25 @@
     "28468844"
   ],
   "nnr": 584.8,
-  "translation_issues": []
+  "translation_issues": [],
+  "ranking": {
+    "ranker": "al-tfidf-lr/1",
+    "scikit_learn": "1.10.0",
+    "pool": 2337,
+    "gold_reachable": 6,
+    "gold_ranks": [
+      8,
+      18,
+      26,
+      56
+    ],
+    "screened_to_95": null,
+    "screened_to_95_of_retrieved": 56,
+    "stopping_rule": {
+      "consecutive_irrelevant": 200,
+      "screened": 256,
+      "found": 4
+    }
+  },
+  "split": "dev"
 }

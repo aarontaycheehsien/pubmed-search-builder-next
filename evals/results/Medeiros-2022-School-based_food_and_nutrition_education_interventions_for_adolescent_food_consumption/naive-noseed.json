@@ -21,5 +21,22 @@
     "29228946"
   ],
   "nnr": 767.0,
-  "translation_issues": []
+  "translation_issues": [],
+  "ranking": {
+    "ranker": "al-tfidf-lr/1",
+    "scikit_learn": "1.10.0",
+    "pool": 767,
+    "gold_reachable": 9,
+    "gold_ranks": [
+      38
+    ],
+    "screened_to_95": null,
+    "screened_to_95_of_retrieved": 38,
+    "stopping_rule": {
+      "consecutive_irrelevant": 200,
+      "screened": 238,
+      "found": 1
+    }
+  },
+  "split": "dev"
 }

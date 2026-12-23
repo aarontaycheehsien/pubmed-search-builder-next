@@ -24,5 +24,36 @@
     "25047415"
   ],
   "nnr": 7.8,
-  "translation_issues": []
+  "translation_issues": [],
+  "ranking": {
+    "ranker": "al-tfidf-lr/1",
+    "scikit_learn": "1.10.0",
+    "pool": 114,
+    "gold_reachable": 26,
+    "gold_ranks": [
+      2,
+      4,
+      7,
+      9,
+      10,
+      11,
+      12,
+      13,
+      14,
+      16,
+      18,
+      21,
+      26,
+      27,
+      30
+    ],
+    "screened_to_95": null,
+    "screened_to_95_of_retrieved": 30,
+    "stopping_rule": {
+      "consecutive_irrelevant": 200,
+      "screened": 114,
+      "found": 15
+    }
+  },
+  "split": "dev"
 }

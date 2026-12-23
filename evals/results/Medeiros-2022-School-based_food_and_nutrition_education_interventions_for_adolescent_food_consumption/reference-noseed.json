@@ -20,5 +20,29 @@
     "pubmed_warning",
     "automatic_term_mapping",
     "truncation_dropped"
-  ]
+  ],
+  "ranking": {
+    "ranker": "al-tfidf-lr/1",
+    "scikit_learn": "1.10.0",
+    "pool": 24320,
+    "gold_reachable": 9,
+    "gold_ranks": [
+      2,
+      22,
+      89,
+      111,
+      127,
+      144,
+      213,
+      2213
+    ],
+    "screened_to_95": null,
+    "screened_to_95_of_retrieved": 2213,
+    "stopping_rule": {
+      "consecutive_irrelevant": 1216,
+      "screened": 1429,
+      "found": 7
+    }
+  },
+  "split": "dev"
 }

@@ -63,5 +63,50 @@
   "unseen_recall_percent": 100.0,
   "leakage": [],
   "valid": true,
-  "run_label": "pubmed-search-builder-next-claude-noseed-20260926T201405Z"
+  "run_label": "pubmed-search-builder-next-claude-noseed-20260926T201405Z",
+  "ranking": {
+    "ranker": "al-tfidf-lr/1",
+    "scikit_learn": "1.10.0",
+    "pool": 2054,
+    "gold_reachable": 29,
+    "gold_ranks": [
+      13,
+      14,
+      15,
+      23,
+      24,
+      29,
+      30,
+      31,
+      32,
+      33,
+      34,
+      35,
+      36,
+      37,
+      38,
+      41,
+      43,
+      48,
+      49,
+      50,
+      51,
+      52,
+      53,
+      56,
+      57,
+      58,
+      61,
+      65,
+      83
+    ],
+    "screened_to_95": 65,
+    "screened_to_95_of_retrieved": 65,
+    "stopping_rule": {
+      "consecutive_irrelevant": 200,
+      "screened": 283,
+      "found": 29
+    }
+  },
+  "split": "dev"
 }

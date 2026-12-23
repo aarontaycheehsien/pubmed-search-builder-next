@@ -28,5 +28,12 @@
   "unseen_retrieved": 8,
   "unseen_recall_percent": 100.0,
   "leakage": [],
-  "valid": true
+  "valid": true,
+  "ranking": {
+    "ranker": "al-tfidf-lr/1",
+    "scikit_learn": "1.10.0",
+    "pool": 83107,
+    "skipped": "more than 40000 records"
+  },
+  "split": "dev"
 }

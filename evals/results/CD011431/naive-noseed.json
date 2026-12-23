@@ -18,5 +18,42 @@
     "18981501"
   ],
   "nnr": 23.9,
-  "translation_issues": []
+  "translation_issues": [],
+  "ranking": {
+    "ranker": "al-tfidf-lr/1",
+    "scikit_learn": "1.10.0",
+    "pool": 502,
+    "gold_reachable": 26,
+    "gold_ranks": [
+      6,
+      7,
+      8,
+      12,
+      20,
+      30,
+      31,
+      39,
+      48,
+      49,
+      51,
+      55,
+      60,
+      63,
+      70,
+      79,
+      80,
+      134,
+      135,
+      160,
+      175
+    ],
+    "screened_to_95": null,
+    "screened_to_95_of_retrieved": 160,
+    "stopping_rule": {
+      "consecutive_irrelevant": 200,
+      "screened": 375,
+      "found": 21
+    }
+  },
+  "split": "dev"
 }

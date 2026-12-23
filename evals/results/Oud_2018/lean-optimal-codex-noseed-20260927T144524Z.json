@@ -33,5 +33,37 @@
   "unseen_retrieved": 16,
   "unseen_recall_percent": 94.1,
   "leakage": [],
-  "valid": true
+  "valid": true,
+  "ranking": {
+    "ranker": "al-tfidf-lr/1",
+    "scikit_learn": "1.10.0",
+    "pool": 1880,
+    "gold_reachable": 17,
+    "gold_ranks": [
+      324,
+      334,
+      342,
+      353,
+      365,
+      367,
+      375,
+      385,
+      389,
+      394,
+      402,
+      405,
+      411,
+      417,
+      420,
+      453
+    ],
+    "screened_to_95": null,
+    "screened_to_95_of_retrieved": 453,
+    "stopping_rule": {
+      "consecutive_irrelevant": 200,
+      "screened": 200,
+      "found": 0
+    }
+  },
+  "split": "dev"
 }

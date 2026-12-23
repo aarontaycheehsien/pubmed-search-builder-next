@@ -45,5 +45,28 @@
   "workspace_started": true,
   "status": "ok",
   "valid": true,
-  "split": "dev"
+  "split": "dev",
+  "ranking": {
+    "ranker": "al-tfidf-lr/1",
+    "scikit_learn": "1.10.0",
+    "pool": 11417,
+    "gold_reachable": 9,
+    "gold_ranks": [
+      1,
+      8,
+      70,
+      83,
+      99,
+      102,
+      133,
+      1493
+    ],
+    "screened_to_95": null,
+    "screened_to_95_of_retrieved": 1493,
+    "stopping_rule": {
+      "consecutive_irrelevant": 570,
+      "screened": 703,
+      "found": 7
+    }
+  }
 }

@@ -16,5 +16,29 @@
     "39883436"
   ],
   "nnr": 199.9,
-  "translation_issues": []
+  "translation_issues": [],
+  "ranking": {
+    "ranker": "al-tfidf-lr/1",
+    "scikit_learn": "1.10.0",
+    "pool": 1599,
+    "gold_reachable": 11,
+    "gold_ranks": [
+      50,
+      55,
+      56,
+      59,
+      60,
+      74,
+      77,
+      81
+    ],
+    "screened_to_95": null,
+    "screened_to_95_of_retrieved": 81,
+    "stopping_rule": {
+      "consecutive_irrelevant": 200,
+      "screened": 281,
+      "found": 8
+    }
+  },
+  "split": "dev"
 }

@@ -38,5 +38,29 @@
   "unseen_retrieved": 8,
   "unseen_recall_percent": 72.7,
   "leakage": [],
-  "valid": true
+  "valid": true,
+  "ranking": {
+    "ranker": "al-tfidf-lr/1",
+    "scikit_learn": "1.10.0",
+    "pool": 1220,
+    "gold_reachable": 11,
+    "gold_ranks": [
+      23,
+      29,
+      31,
+      34,
+      35,
+      41,
+      53,
+      54
+    ],
+    "screened_to_95": null,
+    "screened_to_95_of_retrieved": 54,
+    "stopping_rule": {
+      "consecutive_irrelevant": 200,
+      "screened": 254,
+      "found": 8
+    }
+  },
+  "split": "dev"
 }

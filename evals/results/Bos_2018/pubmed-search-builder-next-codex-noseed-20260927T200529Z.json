@@ -30,5 +30,12 @@
   "unseen_recall_percent": 100.0,
   "leakage": [],
   "valid": true,
-  "rescored_note": "leakage re-checked after harness accepted the evaluator inline [edat] as-of bound; all 595 flagged searches carried it"
+  "rescored_note": "leakage re-checked after harness accepted the evaluator inline [edat] as-of bound; all 595 flagged searches carried it",
+  "ranking": {
+    "ranker": "al-tfidf-lr/1",
+    "scikit_learn": "1.10.0",
+    "pool": 54277,
+    "skipped": "more than 40000 records"
+  },
+  "split": "dev"
 }

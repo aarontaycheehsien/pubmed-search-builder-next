@@ -16,5 +16,29 @@
     "25765534"
   ],
   "nnr": 171.1,
-  "translation_issues": []
+  "translation_issues": [],
+  "ranking": {
+    "ranker": "al-tfidf-lr/1",
+    "scikit_learn": "1.10.0",
+    "pool": 1366,
+    "gold_reachable": 11,
+    "gold_ranks": [
+      2,
+      4,
+      5,
+      6,
+      16,
+      21,
+      42,
+      53
+    ],
+    "screened_to_95": null,
+    "screened_to_95_of_retrieved": 53,
+    "stopping_rule": {
+      "consecutive_irrelevant": 200,
+      "screened": 253,
+      "found": 8
+    }
+  },
+  "split": "dev"
 }
